@@ -1,0 +1,3028 @@
+asyncapi: 3.0.0
+id: urn:it:uniupo:pissir:connectedgames:server-edge
+info:
+  title: PISSIR - Topic MQTT tra server centrale e dispositivi edge
+  version: 1.0.0
+  description: |
+    Topic MQTT scambiati sul **broker centrale** tra i dispositivi edge dei locali e il server
+    centrale. Lato server l'unico client MQTT è l'**Edge Service**
+    (`it.uniupo.pissir.connectedgames.edge`), che inoltra i dati agli altri microservizi tramite
+    le API REST documentate a parte.
+
+    ## Punto di vista
+    Le operazioni sono descritte dal punto di vista dell'Edge Service:
+
+    - `send`: messaggio pubblicato dal server con `MQTTPublisher.publish(topic, msg)`
+      (o `publishEvent(event)`);
+    - `receive`: messaggio sottoscritto dal server con `MQTTSubscriber.subscribe(topic)` e
+      gestito in `MQTTSubscriber.onMessage(msg)` → `SynchronizationManager.receiveEvents()`.
+
+    Il dispositivo edge esegue le operazioni speculari. Elenco dei topic, QoS e URL del broker
+    sono esposti da `MQTTConfig` (`getTopics()`, `getQoS()`, `getBrokerUrl()`, `getClientId()`).
+
+    I topic usati da sensori, attuatori e interfaccia del gioco viaggiano invece sul broker
+    locale dell'edge e sono descritti in `asyncapi-edge-campo.yaml`.
+
+    ## Albero dei topic
+    ```
+    connectedgames/locali/{localeId}/
+    ├── allarmi                                   server → console
+    ├── tornei/incontri                           server → edge     (retained)
+    ├── edge/{edgeId}/
+    │   ├── presenza                              edge → server     (retained, LWT)
+    │   ├── heartbeat                             edge → server
+    │   ├── configurazione                        server → edge     (retained)
+    │   ├── configurazione/conferma               edge → server
+    │   ├── replica/giocatori                     server → edge     (retained)
+    │   ├── credenziali                           server → edge
+    │   ├── conferme                              server → edge
+    │   └── guasti                                edge → server
+    └── giochi/{gameId}/
+        ├── stato                                 edge → server     (retained)
+        ├── comandi                               server → edge
+        ├── comandi/esito                         edge → server
+        ├── contenuti                             server → edge     (retained)
+        ├── prenotazioni                          server → edge     (retained)
+        ├── identificazioni/richiesta             edge → server
+        ├── identificazioni/esito                 server → edge
+        ├── avvio                                 edge → server
+        ├── avvio/esito                           server → edge
+        └── partite/{matchId}/
+            ├── eventi                            edge → server
+            ├── stato                             edge → server     (retained)
+            ├── live                              edge → server     (retained)
+            └── risultato                         edge → server
+    ```
+
+    ## Convenzioni
+    - **Payload**: JSON UTF-8; istanti in formato ISO-8601 UTC; identificativi numerici come nel
+      diagramma delle classi (`Long`).
+    - **QoS**: QoS 1 per tutti i messaggi che modificano lo stato, accoppiato all'idempotenza
+      lato destinatario; QoS 0 solo per `heartbeat` e `live`, dove conta l'ultimo valore.
+    - **Idempotenza** (UC-37): i messaggi che l'edge accoda (eventi, stati e risultati delle
+      partite, guasti) portano una `idempotencyKey`. L'edge marca l'elemento come confermato solo
+      quando riceve l'esito sul topic `conferme`, non al semplice PUBACK del broker.
+    - **Sessione persistente**: edge ed Edge Service si collegano con `cleanSession: false`;
+      i messaggi QoS 1 indirizzati a un edge offline restano in coda sul broker e vengono
+      recapitati al ritorno in linea (UC-11, UC-12, UC-13).
+    - **Retained**: usato per i topic di stato e di configurazione (vale l'ultimo valore). Sui topic
+      di partita si imposta la scadenza MQTT 5 (`messageExpiryInterval`), così i messaggi retained
+      delle partite concluse non si accumulano sul broker.
+    - **Sottoscrizioni del server**: l'Edge Service usa i wildcard, ad esempio
+      `connectedgames/locali/+/giochi/+/partite/+/eventi`; in caso di più istanze può usare una
+      sottoscrizione condivisa (`$share/edge-service/...`). L'ordine degli eventi è ricostruito
+      dal `sequenceNumber`.
+    - **Partite offline** (UC-38, UC-39): durante l'assenza di connettività l'edge accoda i dati
+      localmente; al ritorno in linea li invia con l'endpoint REST `POST /edges/{id}/sync`
+      dell'Edge Service, non con questi topic.
+
+    ## Controllo degli accessi (ACL del broker)
+    - Un **edge** pubblica e sottoscrive solo sotto `connectedgames/locali/{localeId}/edge/{edgeId}/#`
+      e sotto `connectedgames/locali/{localeId}/giochi/{gameId}/#` per i giochi che coordina;
+      legge `connectedgames/locali/{localeId}/tornei/incontri`.
+    - L'**Edge Service** accede in lettura e scrittura a `connectedgames/#`.
+    - **App e console web** (listener WebSocket, token JWT dello User Service) leggono soltanto
+      `giochi/+/stato`, `partite/+/stato`, `partite/+/live` dei locali visibili all'utente e,
+      per gli amministratori di locale, `allarmi`. I locali privati sono filtrati per `localeId`
+      (UC-16, UC-23).
+
+    ## Allineamento con l'implementazione
+    - **Operazioni implementate dall'Edge Service.** Riceve `presenza`, `heartbeat`,
+      `configurazione/conferma`, `guasti`, `giochi/{gameId}/stato`, `comandi/esito` e
+      `partite/{matchId}/eventi`, `stato`, `risultato`. Pubblica `configurazione`, `credenziali`,
+      `conferme`, `comandi` e `contenuti`.
+    - **Non ancora implementate:** `replica/giocatori`, `allarmi`, `tornei/incontri`,
+      `prenotazioni`, `identificazioni/*`, `avvio/*` e `live` (il server non vi pubblica né vi
+      si sottoscrive).
+    - **Postazioni:** le postazioni dei contendenti sono `1`, `2`, ..., nell'ordine dei
+      contendenti della partita. Il `valore` di un evento di gioco è la postazione del
+      contendente a cui si riferisce.
+    - **Punteggio:** lo calcola il Match Service dagli eventi. Il messaggio `risultato` (o lo
+      stato `TERMINATA`) chiude la partita, ma `risultato` ed `esiti` dell'edge non sono usati;
+      anche `conteggiato` e `motivoNonConteggiato` degli eventi li decide il server.
+    - **Stati della partita segnalati dall'edge:** `SOSPESA`, ripresa e `ANNULLATA` ricevono la
+      conferma ma non sono applicati, perché il Match Service li accetta solo
+      dall'amministratore del locale.
+    - **Stato dei giochi:** quello segnalato dall'edge, compreso `OCCUPATO`, è inoltrato al Game
+      Service.
+    - **Configurazione:**
+      - nella configurazione `stato` non vale mai `OCCUPATO`, che gestisce l'edge;
+      - `regolamenti` contiene la versione corrente e quella predefinita del gioco;
+      - i `parametri` sono valori predefiniti fissi;
+      - `configurationVersion` è `v` seguito da 12 cifre esadecimali dell'hash SHA-256 del
+        contenuto.
+    - **Guasti:** un guasto del componente `EDGE` aggiorna lo stato del dispositivo; l'azione
+      `GIOCO_IN_MANUTENZIONE` porta il gioco in `MANUTENZIONE`; il resto viene registrato nel log.
+    - **Broker di sviluppo:** le ACL descritte sopra non sono ancora configurate
+      (`allow_anonymous true`).
+    - **Dispositivo edge** (modulo `edge-device`, `EdgeDeviceApplication`). Esegue le operazioni
+      speculari per `presenza` (con Last Will), `heartbeat`, `configurazione` e la sua `conferma`,
+      `credenziali` (solo registrate nel log), `conferme`, `comandi` e `comandi/esito`,
+      `giochi/{gameId}/stato`, `partite/{matchId}/eventi` e `risultato`. Gli eventi e il risultato
+      restano in una coda in memoria finché non arriva la conferma; il risultato parte quando la
+      condizione di fine del regolamento è raggiunta e tutti gli eventi della partita sono
+      confermati. Non implementati sul dispositivo: modalità autonoma e sincronizzazione offline,
+      `identificazioni/*`, `avvio/*`, `partite/{matchId}/stato`, `live` e i lotti di eventi.
+  contact:
+    name: Progetto PISSIR - Connected Games
+  tags:
+    - name: Edge
+      description: Presenza, heartbeat, credenziali e conferme dei dispositivi edge.
+    - name: Configurazione
+      description: Configurazione replicata sull'edge (giochi, regolamenti, parametri, contenuti).
+    - name: Giochi
+      description: Stato dei giochi installati e comandi di gestione.
+    - name: Partite
+      description: Ciclo di vita, eventi, tabellone e risultato delle partite.
+    - name: Identificazione
+      description: Riconoscimento dei giocatori presso il gioco.
+    - name: Tornei
+      description: Incontri programmati dei tornei.
+    - name: Monitoraggio
+      description: Guasti e allarmi.
+
+defaultContentType: application/json
+
+servers:
+  brokerCentrale:
+    host: localhost:1883
+    protocol: mqtt
+    protocolVersion: '5'
+    title: Broker MQTT centrale
+    summary: Broker usato dai dispositivi edge e dall'Edge Service.
+    description: |
+      Ambiente locale di sviluppo (es. Eclipse Mosquitto). In produzione il broker espone
+      soltanto il listener TLS (`secure-mqtt`, porta 8883).
+    security:
+      - $ref: '#/components/securitySchemes/credenzialiEdge'
+      - $ref: '#/components/securitySchemes/credenzialiServizio'
+    bindings:
+      mqtt:
+        clientId: edge-service
+        cleanSession: false
+        keepAlive: 60
+        bindingVersion: 0.2.0
+  brokerCentraleWs:
+    host: localhost:9001
+    pathname: /mqtt
+    protocol: mqtt
+    protocolVersion: '5'
+    title: Listener WebSocket del broker centrale
+    summary: MQTT su WebSocket per app e console web, in sola lettura.
+    description: |
+      Consente alle app dei giocatori e alle console degli amministratori di sottoscrivere gli
+      aggiornamenti in tempo reale (UC-23, UC-16, UC-40). Non è ammessa la pubblicazione.
+    security:
+      - $ref: '#/components/securitySchemes/jwtUtente'
+
+channels:
+
+  # ---------------------------------------------------------------------------------------------
+  # Dispositivo edge
+  # ---------------------------------------------------------------------------------------------
+
+  edgePresenza:
+    address: connectedgames/locali/{localeId}/edge/{edgeId}/presenza
+    title: Presenza dell'edge
+    summary: Stato di connessione dell'edge (ONLINE/OFFLINE), retained e con Last Will.
+    description: |
+      Alla connessione l'edge pubblica `ONLINE` (retained). Nel CONNECT registra come
+      **Last Will** lo stesso topic con payload `OFFLINE` (QoS 1, retained): se la connessione
+      cade senza DISCONNECT il broker pubblica automaticamente l'assenza. Il server aggiorna
+      `EdgeDevice.stato` e `EdgeDevice.ultimaConnessione`.
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      edgeId:
+        $ref: '#/components/parameters/edgeId'
+    messages:
+      presenzaEdge:
+        $ref: '#/components/messages/PresenzaEdge'
+
+  edgeHeartbeat:
+    address: connectedgames/locali/{localeId}/edge/{edgeId}/heartbeat
+    title: Heartbeat dell'edge
+    summary: Stato periodico dell'edge, della coda locale e dei giochi coordinati.
+    description: |
+      Inviato a intervallo fisso (parametro `intervalloHeartbeatSecondi` della configurazione).
+      Il server valuta le soglie (heartbeat mancanti, coda oltre soglia) e, se necessario,
+      apre un allarme.
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      edgeId:
+        $ref: '#/components/parameters/edgeId'
+    messages:
+      heartbeatEdge:
+        $ref: '#/components/messages/HeartbeatEdge'
+
+  edgeConfigurazione:
+    address: connectedgames/locali/{localeId}/edge/{edgeId}/configurazione
+    title: Configurazione dell'edge
+    summary: Configurazione completa e versionata replicata sull'edge (retained).
+    description: |
+      Snapshot completo della configurazione: giochi assegnati, con sensori, attuatori e
+      regolamenti pubblicati, e parametri operativi. Ogni modifica genera una nuova
+      `configurationVersion` e sostituisce il messaggio retained. Un edge offline la riceve al
+      ritorno in linea.
+
+      Viene pubblicata quando: si installa, modifica o dismette un gioco (UC-11, UC-12); si
+      configura l'edge (UC-13); si pubblica una nuova versione di regolamento per una tipologia
+      installata (UC-10); un gioco cambia edge di riferimento (UC-13).
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      edgeId:
+        $ref: '#/components/parameters/edgeId'
+    messages:
+      configurazioneEdge:
+        $ref: '#/components/messages/ConfigurazioneEdge'
+
+  edgeConfigurazioneConferma:
+    address: connectedgames/locali/{localeId}/edge/{edgeId}/configurazione/conferma
+    title: Conferma della configurazione applicata
+    summary: L'edge conferma (o rifiuta) la versione di configurazione ricevuta.
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      edgeId:
+        $ref: '#/components/parameters/edgeId'
+    messages:
+      confermaConfigurazione:
+        $ref: '#/components/messages/ConfermaConfigurazione'
+
+  edgeReplicaGiocatori:
+    address: connectedgames/locali/{localeId}/edge/{edgeId}/replica/giocatori
+    title: Replica locale dei giocatori
+    summary: Dati minimi per riconoscere i giocatori anche senza server (retained).
+    description: |
+      Replica usata dall'edge per verificare l'identità quando il server non è raggiungibile
+      (UC-18, UC-38). Contiene solo identificativo, nickname, stato e l'hash delle credenziali
+      di identificazione locale (PIN, supporto di prossimità): nessuna password né e-mail.
+      Un giocatore assente dalla replica partecipa come ospite.
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      edgeId:
+        $ref: '#/components/parameters/edgeId'
+    messages:
+      replicaGiocatori:
+        $ref: '#/components/messages/ReplicaGiocatori'
+
+  edgeCredenziali:
+    address: connectedgames/locali/{localeId}/edge/{edgeId}/credenziali
+    title: Rinnovo e revoca delle credenziali dell'edge
+    summary: Nuova credenziale prima della scadenza, oppure revoca.
+    description: |
+      Il server pubblica la nuova credenziale prima della scadenza di quella in uso, con un
+      periodo di sovrapposizione, così l'edge si ricollega senza interrompere il servizio. Con
+      la revoca (dispositivo compromesso o sostituito) il broker chiude la sessione dell'edge.
+
+      Non retained: la credenziale non deve restare memorizzata sul broker. Solo su TLS.
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      edgeId:
+        $ref: '#/components/parameters/edgeId'
+    messages:
+      rinnovoCredenziali:
+        $ref: '#/components/messages/RinnovoCredenziali'
+      revocaCredenziali:
+        $ref: '#/components/messages/RevocaCredenziali'
+
+  edgeConferme:
+    address: connectedgames/locali/{localeId}/edge/{edgeId}/conferme
+    title: Conferme di ricezione del server
+    summary: Esito della registrazione degli elementi inviati dall'edge.
+    description: |
+      Conferma applicativa dei messaggi accodati dall'edge (eventi, stati e risultati delle
+      partite, guasti). Per ogni `idempotencyKey` indica se l'elemento è stato registrato, era un
+      duplicato o è stato rifiutato. L'edge marca come confermati gli elementi `REGISTRATO` e
+      `DUPLICATO` e li rimuove dalla coda. Se l'esito è `CONFIGURAZIONE_OBSOLETA`, allinea la
+      configurazione e ripete l'invio.
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      edgeId:
+        $ref: '#/components/parameters/edgeId'
+    messages:
+      confermaRicezione:
+        $ref: '#/components/messages/ConfermaRicezione'
+
+  edgeGuasti:
+    address: connectedgames/locali/{localeId}/edge/{edgeId}/guasti
+    title: Segnalazioni di guasto
+    summary: Malfunzionamenti di sensori, attuatori o dell'edge stesso.
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      edgeId:
+        $ref: '#/components/parameters/edgeId'
+    messages:
+      segnalazioneGuasto:
+        $ref: '#/components/messages/SegnalazioneGuasto'
+
+  # ---------------------------------------------------------------------------------------------
+  # Locale
+  # ---------------------------------------------------------------------------------------------
+
+  localeAllarmi:
+    address: connectedgames/locali/{localeId}/allarmi
+    title: Allarmi del locale
+    summary: Anomalie rilevate dal server e inoltrate all'amministratore di locale.
+    description: |
+      Il server apre un allarme quando valuta una soglia superata: heartbeat mancanti, coda
+      prossima alla saturazione, guasto di un dispositivo, dati di sincronizzazione rifiutati.
+      La console web dell'amministratore di locale lo riceve tramite il listener WebSocket;
+      l'amministratore di piattaforma sottoscrive `connectedgames/locali/+/allarmi`.
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+      - $ref: '#/servers/brokerCentraleWs'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+    messages:
+      allarme:
+        $ref: '#/components/messages/Allarme'
+
+  localeIncontriTorneo:
+    address: connectedgames/locali/{localeId}/tornei/incontri
+    title: Incontri di torneo programmati nel locale
+    summary: Calendario degli incontri da disputare nel locale (retained).
+    description: |
+      Replica sull'edge degli incontri programmati nel locale, con contendenti attesi e
+      regolamento imposto dal torneo. Consente di selezionare l'incontro presso il gioco e di
+      disputarlo anche in modalità autonoma. Ripubblicato quando il calendario viene generato,
+      rigenerato o cambia lo stato di un incontro.
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+    messages:
+      incontriProgrammati:
+        $ref: '#/components/messages/IncontriProgrammatiLocale'
+
+  # ---------------------------------------------------------------------------------------------
+  # Gioco installato
+  # ---------------------------------------------------------------------------------------------
+
+  giocoStato:
+    address: connectedgames/locali/{localeId}/giochi/{gameId}/stato
+    title: Stato del gioco
+    summary: Stato operativo e disponibilità del gioco (retained).
+    description: |
+      L'edge è la fonte dello stato operativo: lo pubblica quando il gioco diventa occupato o
+      torna disponibile, quando applica un cambio di stato richiesto dal server e quando passa
+      automaticamente in manutenzione per il guasto di un sensore obbligatorio. Il server
+      aggiorna `GiocoInstallato.stato`; le app possono sottoscriverlo per mostrare la
+      disponibilità aggiornata.
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+      - $ref: '#/servers/brokerCentraleWs'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      gameId:
+        $ref: '#/components/parameters/gameId'
+    messages:
+      statoGioco:
+        $ref: '#/components/messages/StatoGioco'
+
+  giocoComandi:
+    address: connectedgames/locali/{localeId}/giochi/{gameId}/comandi
+    title: Comandi al gioco
+    summary: Comandi del server all'edge che coordina il gioco.
+    description: |
+      Comandi originati dalle API REST (Match Service, Game Service) e inoltrati dall'Edge
+      Service. Ogni comando ha un `commandId`; l'edge risponde su `comandi/esito`. Non
+      retained: un comando non deve essere rieseguito alla riconnessione. Un edge offline lo
+      riceve dalla sessione persistente, finché non scade il `messageExpiryInterval`.
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      gameId:
+        $ref: '#/components/parameters/gameId'
+    messages:
+      avviaPartita:
+        $ref: '#/components/messages/ComandoAvviaPartita'
+      sospendiPartita:
+        $ref: '#/components/messages/ComandoSospendiPartita'
+      riprendiPartita:
+        $ref: '#/components/messages/ComandoRiprendiPartita'
+      terminaPartita:
+        $ref: '#/components/messages/ComandoTerminaPartita'
+      annullaPartita:
+        $ref: '#/components/messages/ComandoAnnullaPartita'
+      correggiPunteggio:
+        $ref: '#/components/messages/ComandoCorreggiPunteggio'
+      cambiaStato:
+        $ref: '#/components/messages/ComandoCambiaStato'
+
+  giocoComandiEsito:
+    address: connectedgames/locali/{localeId}/giochi/{gameId}/comandi/esito
+    title: Esito dei comandi
+    summary: Risposta dell'edge a un comando (eseguito, differito, rifiutato).
+    description: |
+      Un comando differito (es. cambio di stato con partita in corso) produce prima l'esito
+      `DIFFERITO` e, quando viene applicato, un secondo esito `ESEGUITO` con lo stesso
+      `commandId`.
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      gameId:
+        $ref: '#/components/parameters/gameId'
+    messages:
+      esitoComando:
+        $ref: '#/components/messages/EsitoComando'
+
+  giocoContenuti:
+    address: connectedgames/locali/{localeId}/giochi/{gameId}/contenuti
+    title: Contenuti del display
+    summary: Palinsesto dei contenuti promozionali del display del gioco (retained).
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      gameId:
+        $ref: '#/components/parameters/gameId'
+    messages:
+      contenutiDisplay:
+        $ref: '#/components/messages/ContenutiDisplay'
+
+  giocoPrenotazioni:
+    address: connectedgames/locali/{localeId}/giochi/{gameId}/prenotazioni
+    title: Prenotazioni del gioco
+    summary: Prenotazioni attive sul gioco (retained).
+    description: |
+      Consente all'edge di riservare il gioco nella fascia prenotata e di riconoscere il
+      prenotante all'ora prevista. Il server ripubblica l'elenco quando una prenotazione viene
+      creata, scade per assenza del prenotante o viene annullata (es. gioco in manutenzione).
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      gameId:
+        $ref: '#/components/parameters/gameId'
+    messages:
+      prenotazioniGioco:
+        $ref: '#/components/messages/PrenotazioniGioco'
+
+  giocoIdentificazioneRichiesta:
+    address: connectedgames/locali/{localeId}/giochi/{gameId}/identificazioni/richiesta
+    title: Richiesta di identificazione
+    summary: L'edge chiede al server di verificare un'identità inserita presso il gioco.
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      gameId:
+        $ref: '#/components/parameters/gameId'
+    messages:
+      richiestaIdentificazione:
+        $ref: '#/components/messages/RichiestaIdentificazione'
+
+  giocoIdentificazioneEsito:
+    address: connectedgames/locali/{localeId}/giochi/{gameId}/identificazioni/esito
+    title: Esito dell'identificazione
+    summary: Giocatore riconosciuto (o meno) e postazione a cui associarlo.
+    description: |
+      Il messaggio è pubblicato in due casi:
+      - come risposta a `identificazioni/richiesta` (PIN o supporto di prossimità), con lo
+        stesso `correlationId`;
+      - senza richiesta dell'edge, quando il giocatore si identifica dall'app inserendo il
+        codice di sessione mostrato dall'interfaccia locale (metodo `APP`).
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      gameId:
+        $ref: '#/components/parameters/gameId'
+    messages:
+      esitoIdentificazione:
+        $ref: '#/components/messages/EsitoIdentificazione'
+
+  giocoAvvioRichiesta:
+    address: connectedgames/locali/{localeId}/giochi/{gameId}/avvio
+    title: Richiesta di avvio dal gioco
+    summary: L'edge chiede al server di creare una partita avviata dall'interfaccia locale.
+    description: |
+      Usato quando l'avvio è richiesto presso il gioco (UC-19, passo 1, "dal gioco"), anche per
+      un incontro di torneo (UC-29). Se l'esito non arriva entro il timeout configurato, l'edge
+      avvia la partita in modalità autonoma (UC-19, sequenza alternativa).
+      L'avvio richiesto dall'app passa invece da `POST /matches` e arriva all'edge come comando
+      `AVVIA_PARTITA`.
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      gameId:
+        $ref: '#/components/parameters/gameId'
+    messages:
+      richiestaAvvioPartita:
+        $ref: '#/components/messages/RichiestaAvvioPartita'
+
+  giocoAvvioEsito:
+    address: connectedgames/locali/{localeId}/giochi/{gameId}/avvio/esito
+    title: Esito della richiesta di avvio
+    summary: Partita creata dal server (con regolamento congelato) oppure avvio respinto.
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      gameId:
+        $ref: '#/components/parameters/gameId'
+    messages:
+      esitoAvvioPartita:
+        $ref: '#/components/messages/EsitoAvvioPartita'
+
+  # ---------------------------------------------------------------------------------------------
+  # Partita
+  # ---------------------------------------------------------------------------------------------
+
+  partitaEventi:
+    address: connectedgames/locali/{localeId}/giochi/{gameId}/partite/{matchId}/eventi
+    title: Eventi di gioco
+    summary: Eventi rilevati dai sensori e già interpretati dall'edge.
+    description: |
+      L'edge riceve l'evento dal sensore, lo filtra (duplicati, antirimbalzo), assegna numero di
+      sequenza e istante di rilevazione, applica il regolamento della partita e lo accoda per
+      l'invio (`SynchronizationManager.bufferEvent` → `transmitEvents` → `MQTTPublisher.publishEvent`).
+      Il server lo registra in modo definitivo come `EventoPartita`
+      (`MatchEventService.createEvent`) e lo conferma su `edge/{edgeId}/conferme`.
+
+      Gli eventi fuori dalla finestra della partita o durante una sospensione sono inviati con
+      `conteggiato: false`. Se la coda è molto arretrata l'edge invia lotti
+      (`LottoEventiGioco`), dando priorità ai dati recenti.
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      gameId:
+        $ref: '#/components/parameters/gameId'
+      matchId:
+        $ref: '#/components/parameters/matchId'
+    messages:
+      eventoGioco:
+        $ref: '#/components/messages/EventoGioco'
+      lottoEventiGioco:
+        $ref: '#/components/messages/LottoEventiGioco'
+
+  partitaStato:
+    address: connectedgames/locali/{localeId}/giochi/{gameId}/partite/{matchId}/stato
+    title: Stato della partita
+    summary: Transizioni del ciclo di vita della partita (retained).
+    description: |
+      Pubblicato dall'edge a ogni transizione di `MatchState`: avvio (`IN_CORSO`), sospensione e
+      ripresa, termine, annullamento (es. sospensione oltre il termine massimo, guasto grave).
+      Il server allinea `Partita.stato`.
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+      - $ref: '#/servers/brokerCentraleWs'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      gameId:
+        $ref: '#/components/parameters/gameId'
+      matchId:
+        $ref: '#/components/parameters/matchId'
+    messages:
+      statoPartita:
+        $ref: '#/components/messages/StatoPartita'
+
+  partitaLive:
+    address: connectedgames/locali/{localeId}/giochi/{gameId}/partite/{matchId}/live
+    title: Tabellone in tempo reale
+    summary: Punteggio, tempo, turno e ultimi eventi della partita (retained).
+    description: |
+      Istantanea del tabellone pubblicata a ogni variazione e almeno una volta al secondo
+      mentre il cronometro è attivo. Le app sottoscrivono questo topic per seguire la partita
+      (UC-23); grazie al retained ricevono subito l'ultimo stato noto, con l'istante di
+      aggiornamento (anche se l'edge è nel frattempo andato offline).
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+      - $ref: '#/servers/brokerCentraleWs'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      gameId:
+        $ref: '#/components/parameters/gameId'
+      matchId:
+        $ref: '#/components/parameters/matchId'
+    messages:
+      tabelloneLive:
+        $ref: '#/components/messages/TabelloneLive'
+
+  partitaRisultato:
+    address: connectedgames/locali/{localeId}/giochi/{gameId}/partite/{matchId}/risultato
+    title: Risultato della partita
+    summary: Punteggi finali ed esiti calcolati dall'edge al termine della partita.
+    description: |
+      Il server registra il risultato su `Partita` e, per le partite di torneo
+      (`incontroId` valorizzato), avvia l'aggiornamento della classifica (UC-30) tramite il
+      Tournament Service.
+    servers:
+      - $ref: '#/servers/brokerCentrale'
+    parameters:
+      localeId:
+        $ref: '#/components/parameters/localeId'
+      gameId:
+        $ref: '#/components/parameters/gameId'
+      matchId:
+        $ref: '#/components/parameters/matchId'
+    messages:
+      risultatoPartita:
+        $ref: '#/components/messages/RisultatoPartita'
+
+operations:
+
+  # ---------------------------------------------------------------------------------------------
+  # Dispositivo edge
+  # ---------------------------------------------------------------------------------------------
+
+  riceviPresenzaEdge:
+    action: receive
+    channel:
+      $ref: '#/channels/edgePresenza'
+    title: Riceve la presenza dell'edge
+    summary: Aggiorna stato e ultima connessione dell'edge.
+    description: |
+      Edge senza connessione: lo stato dei suoi giochi viene mostrato come non aggiornato,
+      con l'istante dell'ultimo contatto (UC-16, UC-23).
+
+      Casi d'uso: UC-40 MonitoraggioPiattaforma, UC-16 ConsultazioneGiochiDisponibili,
+      UC-38 PartitaOffline.
+    tags:
+      - name: Edge
+    bindings:
+      mqtt:
+        qos: 1
+        retain: true
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/edgePresenza/messages/presenzaEdge'
+
+  riceviHeartbeatEdge:
+    action: receive
+    channel:
+      $ref: '#/channels/edgeHeartbeat'
+    title: Riceve l'heartbeat dell'edge
+    summary: Valuta le soglie di monitoraggio per edge e coda locale.
+    description: |
+      Heartbeat mancanti: edge marcato come offline. Coda oltre la soglia: allarme di saturazione.
+
+      Casi d'uso: UC-40 MonitoraggioPiattaforma, UC-13 ConfigurazioneEdge, UC-38 PartitaOffline.
+    tags:
+      - name: Edge
+      - name: Monitoraggio
+    bindings:
+      mqtt:
+        qos: 0
+        retain: false
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/edgeHeartbeat/messages/heartbeatEdge'
+
+  inviaConfigurazioneEdge:
+    action: send
+    channel:
+      $ref: '#/channels/edgeConfigurazione'
+    title: Pubblica la configurazione dell'edge
+    summary: Propaga all'edge giochi, regolamenti e parametri operativi.
+    description: |
+      Casi d'uso: UC-07 ProvisioningEdge (primo scarico), UC-10 DefinizioneRegolamento,
+      UC-11 InstallazioneGioco, UC-12 ModificaDismissioneGioco, UC-13 ConfigurazioneEdge.
+    tags:
+      - name: Configurazione
+    bindings:
+      mqtt:
+        qos: 1
+        retain: true
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/edgeConfigurazione/messages/configurazioneEdge'
+    reply:
+      channel:
+        $ref: '#/channels/edgeConfigurazioneConferma'
+      messages:
+        - $ref: '#/channels/edgeConfigurazioneConferma/messages/confermaConfigurazione'
+
+  riceviConfermaConfigurazione:
+    action: receive
+    channel:
+      $ref: '#/channels/edgeConfigurazioneConferma'
+    title: Riceve la conferma della configurazione
+    summary: Registra la versione di configurazione applicata dall'edge.
+    description: |
+      Aggiorna `EdgeDevice.configurationVersion`.
+
+      Casi d'uso: UC-13 ConfigurazioneEdge, UC-11 InstallazioneGioco, UC-12 ModificaDismissioneGioco.
+    tags:
+      - name: Configurazione
+    bindings:
+      mqtt:
+        qos: 1
+        retain: false
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/edgeConfigurazioneConferma/messages/confermaConfigurazione'
+
+  inviaReplicaGiocatori:
+    action: send
+    channel:
+      $ref: '#/channels/edgeReplicaGiocatori'
+    title: Pubblica la replica dei giocatori
+    summary: Aggiorna i dati per il riconoscimento offline dei giocatori.
+    description: |
+      Casi d'uso: UC-18 IdentificazionePressoGioco, UC-38 PartitaOffline.
+    tags:
+      - name: Identificazione
+    bindings:
+      mqtt:
+        qos: 1
+        retain: true
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/edgeReplicaGiocatori/messages/replicaGiocatori'
+
+  inviaCredenzialiEdge:
+    action: send
+    channel:
+      $ref: '#/channels/edgeCredenziali'
+    title: Rinnova o revoca le credenziali dell'edge
+    description: |
+      Casi d'uso: UC-07 ProvisioningEdge (rinnovo periodico senza interruzione del servizio,
+      revoca per dispositivo compromesso o sostituito).
+    tags:
+      - name: Edge
+    bindings:
+      mqtt:
+        qos: 1
+        retain: false
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/edgeCredenziali/messages/rinnovoCredenziali'
+      - $ref: '#/channels/edgeCredenziali/messages/revocaCredenziali'
+
+  inviaConfermeRicezione:
+    action: send
+    channel:
+      $ref: '#/channels/edgeConferme'
+    title: Conferma gli elementi ricevuti dall'edge
+    summary: Esito per idempotencyKey; permette all'edge di liberare la coda.
+    description: |
+      Casi d'uso: UC-37 TrasmissioneEventiServer, UC-20 RegistrazioneEventoGioco,
+      UC-22 TerminePartita, UC-41 SegnalazioneGuasto.
+    tags:
+      - name: Edge
+    bindings:
+      mqtt:
+        qos: 1
+        retain: false
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/edgeConferme/messages/confermaRicezione'
+
+  riceviSegnalazioneGuasto:
+    action: receive
+    channel:
+      $ref: '#/channels/edgeGuasti'
+    title: Riceve una segnalazione di guasto
+    summary: Traccia la segnalazione, aggiorna lo stato del dispositivo e avvisa l'amministratore di locale.
+    description: |
+      Una segnalazione `CHIUSA` indica un'anomalia transitoria rientrata. Le segnalazioni
+      prodotte mentre l'edge è offline arrivano alla sincronizzazione successiva.
+
+      Casi d'uso: UC-41 SegnalazioneGuasto, UC-14 CambioStatoGioco, UC-21 AggiornamentoInterfacciaLocale.
+    tags:
+      - name: Monitoraggio
+    bindings:
+      mqtt:
+        qos: 1
+        retain: false
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/edgeGuasti/messages/segnalazioneGuasto'
+
+  # ---------------------------------------------------------------------------------------------
+  # Locale
+  # ---------------------------------------------------------------------------------------------
+
+  inviaAllarme:
+    action: send
+    channel:
+      $ref: '#/channels/localeAllarmi'
+    title: Pubblica un allarme del locale
+    description: |
+      Casi d'uso: UC-40 MonitoraggioPiattaforma, UC-41 SegnalazioneGuasto,
+      UC-39 SincronizzazioneDatiOffline (dati rifiutati segnalati all'amministratore di locale).
+    tags:
+      - name: Monitoraggio
+    bindings:
+      mqtt:
+        qos: 1
+        retain: false
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/localeAllarmi/messages/allarme'
+
+  inviaIncontriTorneo:
+    action: send
+    channel:
+      $ref: '#/channels/localeIncontriTorneo'
+    title: Pubblica gli incontri programmati nel locale
+    description: |
+      Casi d'uso: UC-28 GenerazioneCalendarioTorneo, UC-29 PartitaDiTorneo,
+      UC-12 ModificaDismissioneGioco (incontri programmati sul gioco).
+    tags:
+      - name: Tornei
+    bindings:
+      mqtt:
+        qos: 1
+        retain: true
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/localeIncontriTorneo/messages/incontriProgrammati'
+
+  # ---------------------------------------------------------------------------------------------
+  # Gioco installato
+  # ---------------------------------------------------------------------------------------------
+
+  riceviStatoGioco:
+    action: receive
+    channel:
+      $ref: '#/channels/giocoStato'
+    title: Riceve lo stato del gioco
+    summary: Aggiorna lo stato del gioco e la disponibilità mostrata ai giocatori.
+    description: |
+      Casi d'uso: UC-14 CambioStatoGioco, UC-16 ConsultazioneGiochiDisponibili,
+      UC-19 AvvioPartita (gioco occupato), UC-22 TerminePartita (gioco di nuovo disponibile),
+      UC-41 SegnalazioneGuasto (passaggio automatico in manutenzione), UC-42 PrenotazioneGioco.
+    tags:
+      - name: Giochi
+    bindings:
+      mqtt:
+        qos: 1
+        retain: true
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/giocoStato/messages/statoGioco'
+
+  inviaComandoGioco:
+    action: send
+    channel:
+      $ref: '#/channels/giocoComandi'
+    title: Invia un comando al gioco
+    summary: Inoltra all'edge le azioni richieste tramite le API REST.
+    description: |
+      | Comando | Endpoint REST di origine | Casi d'uso |
+      |---|---|---|
+      | `AVVIA_PARTITA` | `POST /matches` | UC-19, UC-29 |
+      | `SOSPENDI_PARTITA` | `POST /matches/{id}/suspend` | UC-25 |
+      | `RIPRENDI_PARTITA` | `POST /matches/{id}/resume` | UC-25 |
+      | `TERMINA_PARTITA` | `POST /matches/{id}/end` | UC-22 (chiusura manuale anticipata) |
+      | `ANNULLA_PARTITA` | `POST /matches/{id}/cancel` | UC-24, UC-25 |
+      | `CORREGGI_PUNTEGGIO` | `PUT /matches/{id}/score` | UC-24 |
+      | `CAMBIA_STATO` | `PATCH /games/{id}/state` | UC-14 |
+    tags:
+      - name: Giochi
+      - name: Partite
+    bindings:
+      mqtt:
+        qos: 1
+        retain: false
+        messageExpiryInterval: 3600
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/giocoComandi/messages/avviaPartita'
+      - $ref: '#/channels/giocoComandi/messages/sospendiPartita'
+      - $ref: '#/channels/giocoComandi/messages/riprendiPartita'
+      - $ref: '#/channels/giocoComandi/messages/terminaPartita'
+      - $ref: '#/channels/giocoComandi/messages/annullaPartita'
+      - $ref: '#/channels/giocoComandi/messages/correggiPunteggio'
+      - $ref: '#/channels/giocoComandi/messages/cambiaStato'
+    reply:
+      channel:
+        $ref: '#/channels/giocoComandiEsito'
+      messages:
+        - $ref: '#/channels/giocoComandiEsito/messages/esitoComando'
+
+  riceviEsitoComando:
+    action: receive
+    channel:
+      $ref: '#/channels/giocoComandiEsito'
+    title: Riceve l'esito di un comando
+    summary: Completa la richiesta REST in attesa o registra l'esecuzione differita.
+    description: |
+      Casi d'uso: UC-14 CambioStatoGioco, UC-19 AvvioPartita, UC-22 TerminePartita,
+      UC-24 CorrezionePunteggio, UC-25 SospensioneRipresaPartita.
+    tags:
+      - name: Giochi
+      - name: Partite
+    bindings:
+      mqtt:
+        qos: 1
+        retain: false
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/giocoComandiEsito/messages/esitoComando'
+
+  inviaContenutiDisplay:
+    action: send
+    channel:
+      $ref: '#/channels/giocoContenuti'
+    title: Pubblica i contenuti del display
+    description: |
+      Origine REST: `POST /games/{id}/contents`.
+
+      Casi d'uso: UC-15 ContenutiDisplayLocale.
+    tags:
+      - name: Configurazione
+    bindings:
+      mqtt:
+        qos: 1
+        retain: true
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/giocoContenuti/messages/contenutiDisplay'
+
+  inviaPrenotazioniGioco:
+    action: send
+    channel:
+      $ref: '#/channels/giocoPrenotazioni'
+    title: Pubblica le prenotazioni del gioco
+    description: |
+      Casi d'uso: UC-42 PrenotazioneGioco, UC-14 CambioStatoGioco (prenotazioni annullate).
+    tags:
+      - name: Giochi
+    bindings:
+      mqtt:
+        qos: 1
+        retain: true
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/giocoPrenotazioni/messages/prenotazioniGioco'
+
+  riceviRichiestaIdentificazione:
+    action: receive
+    channel:
+      $ref: '#/channels/giocoIdentificazioneRichiesta'
+    title: Verifica un'identità inserita presso il gioco
+    summary: Request/reply; la risposta va su identificazioni/esito.
+    description: |
+      Casi d'uso: UC-18 IdentificazionePressoGioco, UC-19 AvvioPartita (passo 3),
+      UC-42 PrenotazioneGioco (riconoscimento del prenotante).
+    tags:
+      - name: Identificazione
+    bindings:
+      mqtt:
+        qos: 1
+        retain: false
+        messageExpiryInterval: 30
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/giocoIdentificazioneRichiesta/messages/richiestaIdentificazione'
+    reply:
+      channel:
+        $ref: '#/channels/giocoIdentificazioneEsito'
+      messages:
+        - $ref: '#/channels/giocoIdentificazioneEsito/messages/esitoIdentificazione'
+
+  inviaEsitoIdentificazione:
+    action: send
+    channel:
+      $ref: '#/channels/giocoIdentificazioneEsito'
+    title: Comunica all'edge un giocatore identificato
+    summary: Risposta a una richiesta dell'edge, oppure identificazione avvenuta dall'app.
+    description: |
+      Casi d'uso: UC-18 IdentificazionePressoGioco, UC-42 PrenotazioneGioco.
+    tags:
+      - name: Identificazione
+    bindings:
+      mqtt:
+        qos: 1
+        retain: false
+        messageExpiryInterval: 30
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/giocoIdentificazioneEsito/messages/esitoIdentificazione'
+
+  riceviRichiestaAvvioPartita:
+    action: receive
+    channel:
+      $ref: '#/channels/giocoAvvioRichiesta'
+    title: Crea una partita avviata presso il gioco
+    summary: Request/reply; la risposta va su avvio/esito.
+    description: |
+      Il server esegue `MatchService.createMatch`: verifica stato del gioco, numero di
+      contendenti, regolamento pubblicato e, per i tornei, finestra di svolgimento e
+      contendenti attesi; congela regolamento e composizione delle squadre.
+
+      Casi d'uso: UC-19 AvvioPartita, UC-29 PartitaDiTorneo.
+    tags:
+      - name: Partite
+    bindings:
+      mqtt:
+        qos: 1
+        retain: false
+        messageExpiryInterval: 30
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/giocoAvvioRichiesta/messages/richiestaAvvioPartita'
+    reply:
+      channel:
+        $ref: '#/channels/giocoAvvioEsito'
+      messages:
+        - $ref: '#/channels/giocoAvvioEsito/messages/esitoAvvioPartita'
+
+  inviaEsitoAvvioPartita:
+    action: send
+    channel:
+      $ref: '#/channels/giocoAvvioEsito'
+    title: Comunica all'edge l'esito della richiesta di avvio
+    summary: Partita creata con regolamento congelato, oppure avvio respinto con il motivo.
+    description: |
+      Gioco occupato o in manutenzione, numero di contendenti non valido, incontro fuori dalla
+      finestra di svolgimento: avvio respinto. Contendente di torneo assente: incontro non
+      disputato per forfait.
+
+      Casi d'uso: UC-19 AvvioPartita, UC-29 PartitaDiTorneo.
+    tags:
+      - name: Partite
+    bindings:
+      mqtt:
+        qos: 1
+        retain: false
+        messageExpiryInterval: 30
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/giocoAvvioEsito/messages/esitoAvvioPartita'
+
+  # ---------------------------------------------------------------------------------------------
+  # Partita
+  # ---------------------------------------------------------------------------------------------
+
+  riceviEventiGioco:
+    action: receive
+    channel:
+      $ref: '#/channels/partitaEventi'
+    title: Riceve gli eventi di gioco
+    summary: Registra gli eventi (deduplicati per idempotencyKey) e li conferma all'edge.
+    description: |
+      Evento duplicato: scartato e confermato come `DUPLICATO`. Evento fuori finestra o durante
+      la sospensione: registrato e non conteggiato.
+
+      Casi d'uso: UC-20 RegistrazioneEventoGioco, UC-37 TrasmissioneEventiServer,
+      UC-25 SospensioneRipresaPartita.
+    tags:
+      - name: Partite
+    bindings:
+      mqtt:
+        qos: 1
+        retain: false
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/partitaEventi/messages/eventoGioco'
+      - $ref: '#/channels/partitaEventi/messages/lottoEventiGioco'
+
+  riceviStatoPartita:
+    action: receive
+    channel:
+      $ref: '#/channels/partitaStato'
+    title: Riceve le transizioni di stato della partita
+    description: |
+      Casi d'uso: UC-19 AvvioPartita, UC-22 TerminePartita, UC-25 SospensioneRipresaPartita,
+      UC-38 PartitaOffline, UC-41 SegnalazioneGuasto (partita sospesa o annullata per guasto).
+    tags:
+      - name: Partite
+    bindings:
+      mqtt:
+        qos: 1
+        retain: true
+        messageExpiryInterval: 86400
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/partitaStato/messages/statoPartita'
+
+  riceviTabelloneLive:
+    action: receive
+    channel:
+      $ref: '#/channels/partitaLive'
+    title: Riceve il tabellone in tempo reale
+    summary: Aggiorna l'ultimo stato noto della partita, restituito da GET /matches/{id}.
+    description: |
+      Casi d'uso: UC-23 MonitoraggioPartitaTempoReale, UC-21 AggiornamentoInterfacciaLocale.
+    tags:
+      - name: Partite
+    bindings:
+      mqtt:
+        qos: 0
+        retain: true
+        messageExpiryInterval: 86400
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/partitaLive/messages/tabelloneLive'
+
+  riceviRisultatoPartita:
+    action: receive
+    channel:
+      $ref: '#/channels/partitaRisultato'
+    title: Riceve il risultato della partita
+    summary: Registra il risultato e aggiorna statistiche e classifica del torneo.
+    description: |
+      Casi d'uso: UC-22 TerminePartita, UC-29 PartitaDiTorneo, UC-30 AggiornamentoClassificaTorneo.
+    tags:
+      - name: Partite
+      - name: Tornei
+    bindings:
+      mqtt:
+        qos: 1
+        retain: false
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/partitaRisultato/messages/risultatoPartita'
+
+components:
+
+  securitySchemes:
+    credenzialiEdge:
+      type: userPassword
+      description: |
+        Credenziali del dispositivo edge rilasciate in fase di provisioning (UC-07): username
+        uguale all'identificativo dell'edge (es. `edge-5`), password uguale alla credenziale con
+        scadenza. Il broker applica le ACL per locale ed edge descritte nell'introduzione.
+    credenzialiServizio:
+      type: userPassword
+      description: Account di servizio dell'Edge Service, con accesso a `connectedgames/#`.
+    jwtUtente:
+      type: userPassword
+      description: |
+        App e console web: username uguale all'id utente, password uguale al token JWT rilasciato
+        dallo User Service (login locale o federato). Accesso in sola lettura, filtrato per ruolo
+        e visibilità dei locali.
+
+  parameters:
+    localeId:
+      description: Identificativo del locale (`Locale.idLocale`).
+      examples:
+        - '12'
+    edgeId:
+      description: Identificativo del dispositivo edge (`EdgeDevice.idEdge`).
+      examples:
+        - '5'
+    gameId:
+      description: Identificativo del gioco installato (`GiocoInstallato.idGioco`).
+      examples:
+        - '101'
+    matchId:
+      description: |
+        Identificativo della partita (`Partita.idPartita`), assegnato dal server alla creazione
+        della partita.
+      examples:
+        - '9001'
+
+  messages:
+
+    PresenzaEdge:
+      name: PresenzaEdge
+      title: Presenza dell'edge
+      summary: ONLINE alla connessione, OFFLINE come Last Will.
+      payload:
+        $ref: '#/components/schemas/PresenzaEdge'
+      examples:
+        - name: online
+          summary: Edge appena collegato.
+          payload:
+            edgeId: 5
+            localeId: 12
+            stato: ONLINE
+            timestamp: '2026-10-09T18:00:00Z'
+            configurationVersion: v14
+        - name: lastWill
+          summary: Payload registrato come Last Will.
+          payload:
+            edgeId: 5
+            localeId: 12
+            stato: OFFLINE
+
+    HeartbeatEdge:
+      name: HeartbeatEdge
+      title: Heartbeat dell'edge
+      payload:
+        $ref: '#/components/schemas/HeartbeatEdge'
+      examples:
+        - name: regolare
+          payload:
+            edgeId: 5
+            localeId: 12
+            timestamp: '2026-10-09T18:30:00Z'
+            stato: ONLINE
+            modalitaOffline: false
+            configurationVersion: v14
+            coda:
+              elementiInAttesa: 3
+              capacita: 50000
+              elementoPiuVecchio: '2026-10-09T18:29:58Z'
+            giochi:
+              - gameId: 101
+                stato: OCCUPATO
+                matchId: 9001
+              - gameId: 102
+                stato: DISPONIBILE
+
+    ConfigurazioneEdge:
+      name: ConfigurazioneEdge
+      title: Configurazione dell'edge
+      payload:
+        $ref: '#/components/schemas/ConfigurazioneEdge'
+      examples:
+        - name: biliardino
+          payload:
+            edgeId: 5
+            localeId: 12
+            configurationVersion: v14
+            emessaIl: '2026-10-09T10:00:00Z'
+            parametri:
+              intervalloHeartbeatSecondi: 30
+              sogliaAntirimbalzoMs: 250
+              ritenzioneLocaleGiorni: 30
+              capacitaCoda: 50000
+              termineMassimoSospensioneSecondi: 900
+              timeoutRispostaServerSecondi: 5
+            giochi:
+              - gameId: 101
+                gameTypeId: 3
+                nome: Biliardino
+                codice: BIL-01
+                label: Biliardino sala principale
+                stato: DISPONIBILE
+                numeroContendenti: 2
+                modalitaIdentificazione: [APP, PIN, PROSSIMITA]
+                prenotazioniAbilitate: true
+                regolamentoPredefinito: '2'
+                regolamenti:
+                  - versione: '2'
+                    contenuto: '{"punteggioIniziale": 0, "regole": [{"evento": "GOAL", "delta": 1, "destinatario": "AVVERSARIO"}], "fine": {"punteggio": 10}}'
+                sensori:
+                  - idSensore: 1
+                    tipo: GOAL
+                    descrizione: Sensore di passaggio della pallina nella porta A.
+                    obbligatorio: true
+                    emulato: false
+                  - idSensore: 2
+                    tipo: GOAL
+                    descrizione: Sensore di passaggio della pallina nella porta B.
+                    obbligatorio: true
+                    emulato: false
+                attuatori:
+                  - idAttuatore: 1
+                    tipo: DISPLAY
+                    descrizione: Tabellone del punteggio.
+                    emulato: false
+
+    ConfermaConfigurazione:
+      name: ConfermaConfigurazione
+      title: Conferma della configurazione
+      payload:
+        $ref: '#/components/schemas/ConfermaConfigurazione'
+      examples:
+        - name: applicata
+          payload:
+            edgeId: 5
+            configurationVersion: v14
+            esito: APPLICATA
+            timestamp: '2026-10-09T10:00:03Z'
+        - name: rifiutata
+          payload:
+            edgeId: 5
+            configurationVersion: v15
+            esito: RIFIUTATA
+            motivo: capacitaCoda superiore alla memoria disponibile sul dispositivo.
+            timestamp: '2026-10-10T09:12:00Z'
+
+    ReplicaGiocatori:
+      name: ReplicaGiocatori
+      title: Replica dei giocatori
+      payload:
+        $ref: '#/components/schemas/ReplicaGiocatori'
+      examples:
+        - name: replica
+          payload:
+            versione: '2026-10-09T06:00:00Z'
+            generataIl: '2026-10-09T06:00:00Z'
+            giocatori:
+              - playerId: 42
+                username: mario88
+                stato: ATTIVO
+                credenzialiLocali:
+                  - metodo: PIN
+                    hash: '$argon2id$v=19$m=65536,t=3,p=1$c2FsdA$aGFzaA'
+                  - metodo: PROSSIMITA
+                    hash: '$argon2id$v=19$m=65536,t=3,p=1$c2FsdDI$aGFzaDI'
+
+    RinnovoCredenziali:
+      name: RinnovoCredenziali
+      title: Rinnovo delle credenziali
+      payload:
+        $ref: '#/components/schemas/RinnovoCredenziali'
+      examples:
+        - name: rinnovo
+          payload:
+            tipo: RINNOVO
+            edgeId: 5
+            credenziale: 3b1f0c9e-6a2d-4f7b-9d1e-2c4a8b7e5f60
+            validaDal: '2026-10-12T00:00:00Z'
+            scadenza: '2027-01-12T00:00:00Z'
+            emessaIl: '2026-10-11T00:00:00Z'
+
+    RevocaCredenziali:
+      name: RevocaCredenziali
+      title: Revoca delle credenziali
+      payload:
+        $ref: '#/components/schemas/RevocaCredenziali'
+      examples:
+        - name: revoca
+          payload:
+            tipo: REVOCA
+            edgeId: 5
+            motivo: SOSTITUZIONE_DISPOSITIVO
+            revocataIl: '2026-10-11T08:00:00Z'
+
+    ConfermaRicezione:
+      name: ConfermaRicezione
+      title: Conferma di ricezione
+      payload:
+        $ref: '#/components/schemas/ConfermaRicezione'
+      examples:
+        - name: misto
+          payload:
+            edgeId: 5
+            timestamp: '2026-10-09T18:32:16Z'
+            elementi:
+              - idempotencyKey: '5:9001:17'
+                esito: REGISTRATO
+                idAssegnato: 50123
+              - idempotencyKey: '5:9001:16'
+                esito: DUPLICATO
+        - name: configurazioneObsoleta
+          payload:
+            edgeId: 5
+            timestamp: '2026-10-09T18:32:16Z'
+            configurationVersionAttesa: v15
+            elementi:
+              - idempotencyKey: '5:9001:18'
+                esito: RIFIUTATO
+                motivo: CONFIGURAZIONE_OBSOLETA
+
+    SegnalazioneGuasto:
+      name: SegnalazioneGuasto
+      title: Segnalazione di guasto
+      payload:
+        $ref: '#/components/schemas/SegnalazioneGuasto'
+      examples:
+        - name: sensoreGuasto
+          payload:
+            idempotencyKey: '5:guasto:3f2a'
+            segnalazioneId: 3f2a6b1c-0d4e-4f5a-8b9c-1d2e3f4a5b6c
+            edgeId: 5
+            localeId: 12
+            gameId: 101
+            componente:
+              tipo: SENSORE
+              id: 2
+            gravita: GUASTO
+            statoSegnalazione: APERTA
+            descrizione: Il sensore della porta B non risponde da 60 secondi.
+            rilevataIl: '2026-10-09T18:40:00Z'
+            azioni: [PARTITA_SOSPESA, GIOCO_IN_MANUTENZIONE]
+
+    Allarme:
+      name: Allarme
+      title: Allarme del locale
+      payload:
+        $ref: '#/components/schemas/Allarme'
+      examples:
+        - name: edgeOffline
+          payload:
+            allarmeId: 811
+            localeId: 12
+            edgeId: 5
+            tipo: EDGE_OFFLINE
+            gravita: ALTA
+            stato: APERTO
+            descrizione: Nessun heartbeat dall'edge 5 da 3 intervalli.
+            apertoIl: '2026-10-09T19:02:00Z'
+
+    IncontriProgrammatiLocale:
+      name: IncontriProgrammatiLocale
+      title: Incontri programmati nel locale
+      payload:
+        $ref: '#/components/schemas/IncontriProgrammatiLocale'
+      examples:
+        - name: calendario
+          payload:
+            localeId: 12
+            aggiornatoIl: '2026-11-01T10:00:00Z'
+            incontri:
+              - idIncontro: 7001
+                tournamentId: 21
+                gameTypeId: 3
+                regolamentoVersione: '2'
+                modalita: INDIVIDUALE
+                contenderIds: [42, 57]
+                localeId: 12
+                dataOra: '2026-11-05T19:00:00Z'
+                finestraSvolgimento:
+                  inizio: '2026-11-05T18:30:00Z'
+                  fine: '2026-11-05T21:00:00Z'
+                stato: PROGRAMMATO
+
+    StatoGioco:
+      name: StatoGioco
+      title: Stato del gioco
+      payload:
+        $ref: '#/components/schemas/StatoGioco'
+      examples:
+        - name: occupato
+          payload:
+            gameId: 101
+            edgeId: 5
+            stato: OCCUPATO
+            matchId: 9001
+            riservato: false
+            origine: PARTITA
+            timestamp: '2026-10-09T18:30:00Z'
+        - name: manutenzioneAutomatica
+          payload:
+            gameId: 101
+            edgeId: 5
+            stato: MANUTENZIONE
+            riservato: false
+            origine: GUASTO
+            motivo: Sensore obbligatorio 2 guasto.
+            timestamp: '2026-10-09T18:40:01Z'
+
+    ComandoAvviaPartita:
+      name: ComandoAvviaPartita
+      title: Comando AVVIA_PARTITA
+      summary: Partita creata dal server; l'edge azzera il tabellone e avvia il cronometro.
+      payload:
+        $ref: '#/components/schemas/ComandoAvviaPartita'
+      correlationId:
+        $ref: '#/components/correlationIds/commandId'
+      examples:
+        - name: individuale
+          payload:
+            commandId: 0b8e6f2a-1c3d-4e5f-9a7b-6c5d4e3f2a1b
+            tipo: AVVIA_PARTITA
+            gameId: 101
+            matchId: 9001
+            modalita: INDIVIDUALE
+            regolamentoVersione: '2'
+            contendenti:
+              - participantId: 42
+                tipo: GIOCATORE
+                postazione: '1'
+              - participantId: 57
+                tipo: GIOCATORE
+                postazione: '2'
+            emessoIl: '2026-10-09T18:29:58Z'
+
+    ComandoSospendiPartita:
+      name: ComandoSospendiPartita
+      title: Comando SOSPENDI_PARTITA
+      payload:
+        $ref: '#/components/schemas/ComandoSospendiPartita'
+      correlationId:
+        $ref: '#/components/correlationIds/commandId'
+      examples:
+        - name: sospensione
+          payload:
+            commandId: 6a1b2c3d-4e5f-4a7b-8c9d-0e1f2a3b4c5d
+            tipo: SOSPENDI_PARTITA
+            gameId: 101
+            matchId: 9001
+            motivo: Pallina uscita dal campo.
+            emessoIl: '2026-10-09T18:35:00Z'
+
+    ComandoRiprendiPartita:
+      name: ComandoRiprendiPartita
+      title: Comando RIPRENDI_PARTITA
+      payload:
+        $ref: '#/components/schemas/ComandoRiprendiPartita'
+      correlationId:
+        $ref: '#/components/correlationIds/commandId'
+      examples:
+        - name: ripresa
+          payload:
+            commandId: 7b2c3d4e-5f6a-4b8c-9d0e-1f2a3b4c5d6e
+            tipo: RIPRENDI_PARTITA
+            gameId: 101
+            matchId: 9001
+            emessoIl: '2026-10-09T18:37:00Z'
+
+    ComandoTerminaPartita:
+      name: ComandoTerminaPartita
+      title: Comando TERMINA_PARTITA
+      summary: Chiusura manuale anticipata da parte dell'amministratore di locale.
+      payload:
+        $ref: '#/components/schemas/ComandoTerminaPartita'
+      correlationId:
+        $ref: '#/components/correlationIds/commandId'
+      examples:
+        - name: chiusuraManuale
+          payload:
+            commandId: 8c3d4e5f-6a7b-4c9d-8e1f-2a3b4c5d6e7f
+            tipo: TERMINA_PARTITA
+            gameId: 101
+            matchId: 9001
+            motivo: Chiusura del locale.
+            emessoIl: '2026-10-09T23:55:00Z'
+
+    ComandoAnnullaPartita:
+      name: ComandoAnnullaPartita
+      title: Comando ANNULLA_PARTITA
+      payload:
+        $ref: '#/components/schemas/ComandoAnnullaPartita'
+      correlationId:
+        $ref: '#/components/correlationIds/commandId'
+      examples:
+        - name: annullamento
+          payload:
+            commandId: 9d4e5f6a-7b8c-4d0e-9f2a-3b4c5d6e7f80
+            tipo: ANNULLA_PARTITA
+            gameId: 101
+            matchId: 9001
+            motivo: Partita avviata per errore.
+            emessoIl: '2026-10-09T18:31:00Z'
+
+    ComandoCorreggiPunteggio:
+      name: ComandoCorreggiPunteggio
+      title: Comando CORREGGI_PUNTEGGIO
+      summary: Allinea display e stato locale dell'edge al punteggio corretto.
+      payload:
+        $ref: '#/components/schemas/ComandoCorreggiPunteggio'
+      correlationId:
+        $ref: '#/components/correlationIds/commandId'
+      examples:
+        - name: correzione
+          payload:
+            commandId: 1e5f6a7b-8c9d-4e1f-a2b3-4c5d6e7f8091
+            tipo: CORREGGI_PUNTEGGIO
+            gameId: 101
+            matchId: 9001
+            risultato: '10-8'
+            punteggi:
+              - participantId: 42
+                punteggio: 10
+              - participantId: 57
+                punteggio: 8
+            motivo: Goal non rilevato dal sensore della porta B.
+            emessoIl: '2026-10-09T18:45:00Z'
+
+    ComandoCambiaStato:
+      name: ComandoCambiaStato
+      title: Comando CAMBIA_STATO
+      payload:
+        $ref: '#/components/schemas/ComandoCambiaStato'
+      correlationId:
+        $ref: '#/components/correlationIds/commandId'
+      examples:
+        - name: manutenzione
+          payload:
+            commandId: 2f6a7b8c-9d0e-4f2a-b3c4-5d6e7f8091a2
+            tipo: CAMBIA_STATO
+            gameId: 101
+            stato: MANUTENZIONE
+            motivo: Sostituzione delle aste.
+            emessoIl: '2026-10-10T09:00:00Z'
+
+    EsitoComando:
+      name: EsitoComando
+      title: Esito di un comando
+      payload:
+        $ref: '#/components/schemas/EsitoComando'
+      correlationId:
+        $ref: '#/components/correlationIds/commandId'
+      examples:
+        - name: differito
+          payload:
+            commandId: 2f6a7b8c-9d0e-4f2a-b3c4-5d6e7f8091a2
+            tipo: CAMBIA_STATO
+            gameId: 101
+            esito: DIFFERITO
+            motivo: Partita 9001 in corso; transizione alla fine della partita.
+            timestamp: '2026-10-10T09:00:01Z'
+
+    ContenutiDisplay:
+      name: ContenutiDisplay
+      title: Contenuti del display
+      payload:
+        $ref: '#/components/schemas/ContenutiDisplay'
+      examples:
+        - name: palinsesto
+          payload:
+            gameId: 101
+            versione: 7
+            aggiornatoIl: '2026-10-09T09:00:00Z'
+            contenuti:
+              - contenutoId: 31
+                content: https://cdn.example.com/promo/happy-hour.png
+                formato: image/png
+                priorita: 10
+                validoDal: '2026-10-09T17:00:00Z'
+                validoAl: '2026-10-09T20:00:00Z'
+            contenutoPredefinito: https://cdn.example.com/promo/logo-locale.png
+
+    PrenotazioniGioco:
+      name: PrenotazioniGioco
+      title: Prenotazioni del gioco
+      payload:
+        $ref: '#/components/schemas/PrenotazioniGioco'
+      examples:
+        - name: prenotazioni
+          payload:
+            gameId: 101
+            aggiornatoIl: '2026-10-09T12:00:00Z'
+            prenotazioni:
+              - prenotazioneId: 640
+                playerId: 42
+                username: mario88
+                inizio: '2026-10-09T21:00:00Z'
+                fine: '2026-10-09T21:30:00Z'
+                stato: ATTIVA
+
+    RichiestaIdentificazione:
+      name: RichiestaIdentificazione
+      title: Richiesta di identificazione
+      payload:
+        $ref: '#/components/schemas/RichiestaIdentificazione'
+      correlationId:
+        $ref: '#/components/correlationIds/correlationId'
+      examples:
+        - name: pin
+          payload:
+            correlationId: c0ffee00-1234-4abc-9def-001122334455
+            gameId: 101
+            codiceSessione: K7Q2
+            postazione: '1'
+            metodo: PIN
+            credenziale: '4821'
+            richiestaIl: '2026-10-09T18:28:00Z'
+
+    EsitoIdentificazione:
+      name: EsitoIdentificazione
+      title: Esito dell'identificazione
+      payload:
+        $ref: '#/components/schemas/EsitoIdentificazione'
+      correlationId:
+        $ref: '#/components/correlationIds/correlationId'
+      examples:
+        - name: rispostaPin
+          payload:
+            correlationId: c0ffee00-1234-4abc-9def-001122334455
+            gameId: 101
+            codiceSessione: K7Q2
+            postazione: '1'
+            metodo: PIN
+            esito: RICONOSCIUTO
+            playerId: 42
+            username: mario88
+            timestamp: '2026-10-09T18:28:01Z'
+        - name: daApp
+          summary: Identificazione avvenuta dall'app, senza richiesta dell'edge.
+          payload:
+            gameId: 101
+            codiceSessione: K7Q2
+            postazione: '2'
+            metodo: APP
+            esito: RICONOSCIUTO
+            playerId: 57
+            username: lucia_b
+            timestamp: '2026-10-09T18:28:20Z'
+
+    RichiestaAvvioPartita:
+      name: RichiestaAvvioPartita
+      title: Richiesta di avvio della partita
+      payload:
+        $ref: '#/components/schemas/RichiestaAvvioPartita'
+      correlationId:
+        $ref: '#/components/correlationIds/correlationId'
+      examples:
+        - name: conOspite
+          payload:
+            correlationId: a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d
+            gameId: 101
+            edgeId: 5
+            modalita: INDIVIDUALE
+            contendenti:
+              - participantId: 42
+                tipo: GIOCATORE
+                postazione: '1'
+              - tipo: OSPITE
+                postazione: '2'
+            richiestaIl: '2026-10-09T18:29:30Z'
+
+    EsitoAvvioPartita:
+      name: EsitoAvvioPartita
+      title: Esito della richiesta di avvio
+      payload:
+        $ref: '#/components/schemas/EsitoAvvioPartita'
+      correlationId:
+        $ref: '#/components/correlationIds/correlationId'
+      examples:
+        - name: accettata
+          payload:
+            correlationId: a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d
+            gameId: 101
+            esito: ACCETTATA
+            matchId: 9001
+            regolamentoVersione: '2'
+            contendenti:
+              - participantId: 42
+                tipo: GIOCATORE
+                postazione: '1'
+              - tipo: OSPITE
+                postazione: '2'
+            timestamp: '2026-10-09T18:29:31Z'
+        - name: respinta
+          payload:
+            correlationId: a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d
+            gameId: 101
+            esito: RIFIUTATA
+            motivo: NUMERO_CONTENDENTI_NON_VALIDO
+            timestamp: '2026-10-09T18:29:31Z'
+
+    EventoGioco:
+      name: EventoGioco
+      title: Evento di gioco
+      payload:
+        $ref: '#/components/schemas/EventoGioco'
+      examples:
+        - name: goal
+          payload:
+            idempotencyKey: '5:9001:17'
+            matchId: 9001
+            edgeId: 5
+            gameId: 101
+            sensorId: 1
+            sequenceNumber: 17
+            timestamp: '2026-10-09T18:32:15Z'
+            tipo: GOAL
+            valore: '1'
+            conteggiato: true
+            configurationVersion: v14
+        - name: duranteSospensione
+          payload:
+            idempotencyKey: '5:9001:21'
+            matchId: 9001
+            edgeId: 5
+            gameId: 101
+            sensorId: 2
+            sequenceNumber: 21
+            timestamp: '2026-10-09T18:35:40Z'
+            tipo: GOAL
+            valore: '2'
+            conteggiato: false
+            motivoNonConteggiato: PARTITA_SOSPESA
+            configurationVersion: v14
+
+    LottoEventiGioco:
+      name: LottoEventiGioco
+      title: Lotto di eventi di gioco
+      summary: Più eventi della stessa partita in un unico messaggio (coda arretrata).
+      payload:
+        $ref: '#/components/schemas/LottoEventiGioco'
+      examples:
+        - name: lotto
+          payload:
+            matchId: 9001
+            edgeId: 5
+            eventi:
+              - idempotencyKey: '5:9001:18'
+                matchId: 9001
+                edgeId: 5
+                gameId: 101
+                sensorId: 2
+                sequenceNumber: 18
+                timestamp: '2026-10-09T18:33:02Z'
+                tipo: GOAL
+                valore: '2'
+                conteggiato: true
+                configurationVersion: v14
+              - idempotencyKey: '5:9001:19'
+                matchId: 9001
+                edgeId: 5
+                gameId: 101
+                sensorId: 1
+                sequenceNumber: 19
+                timestamp: '2026-10-09T18:33:40Z'
+                tipo: GOAL
+                valore: '1'
+                conteggiato: true
+                configurationVersion: v14
+
+    StatoPartita:
+      name: StatoPartita
+      title: Stato della partita
+      payload:
+        $ref: '#/components/schemas/StatoPartita'
+      examples:
+        - name: sospesa
+          payload:
+            idempotencyKey: '5:9001:stato:3'
+            matchId: 9001
+            gameId: 101
+            edgeId: 5
+            stato: SOSPESA
+            statoPrecedente: IN_CORSO
+            motivo: Pallina uscita dal campo.
+            modalitaAutonoma: false
+            regolamentoVersione: '2'
+            timestamp: '2026-10-09T18:35:00Z'
+
+    TabelloneLive:
+      name: TabelloneLive
+      title: Tabellone in tempo reale
+      payload:
+        $ref: '#/components/schemas/TabelloneLive'
+      examples:
+        - name: inCorso
+          payload:
+            matchId: 9001
+            gameId: 101
+            stato: IN_CORSO
+            punteggi:
+              - participantId: 42
+                punteggio: 6
+              - participantId: 57
+                punteggio: 4
+            turno: 42
+            tempoTrascorsoSecondi: 312
+            tempoResiduoSecondi: 288
+            ultimiEventi:
+              - sequenceNumber: 17
+                timestamp: '2026-10-09T18:32:15Z'
+                tipo: GOAL
+                valore: '1'
+            modalitaAutonoma: false
+            aggiornatoIl: '2026-10-09T18:35:12Z'
+
+    RisultatoPartita:
+      name: RisultatoPartita
+      title: Risultato della partita
+      payload:
+        $ref: '#/components/schemas/RisultatoPartita'
+      examples:
+        - name: vittoria
+          payload:
+            idempotencyKey: '5:9001:risultato'
+            matchId: 9001
+            gameId: 101
+            edgeId: 5
+            dataOra: '2026-10-09T18:30:00Z'
+            durata: 600
+            risultato: '10-7'
+            esiti:
+              - participantId: 42
+                punteggio: 10
+                esito: VITTORIA
+                posizione: 1
+              - participantId: 57
+                punteggio: 7
+                esito: SCONFITTA
+                posizione: 2
+            spareggioApplicato: false
+            chiusura: AUTOMATICA
+            condizioneFine: Raggiunti 10 punti.
+            regolamentoVersione: '2'
+            modalitaAutonoma: false
+            terminataIl: '2026-10-09T18:40:00Z'
+
+  correlationIds:
+    commandId:
+      description: Identificativo del comando, riportato nell'esito.
+      location: $message.payload#/commandId
+    correlationId:
+      description: Identificativo della richiesta, riportato nella risposta.
+      location: $message.payload#/correlationId
+
+  schemas:
+
+    # --- Tipi comuni ------------------------------------------------------------------------
+
+    Id:
+      type: integer
+      format: int64
+      minimum: 1
+    Istante:
+      type: string
+      format: date-time
+    IdempotencyKey:
+      type: string
+      description: |
+        Chiave di idempotenza assegnata dall'edge e univoca per edge. Per gli eventi vale
+        `{edgeId}:{matchId}:{sequenceNumber}`.
+      examples: ['5:9001:17']
+    Uuid:
+      type: string
+      format: uuid
+    VersioneRegolamento:
+      type: string
+      description: Versione pubblicata (immutabile) del regolamento.
+      examples: ['2']
+
+    MatchState:
+      type: string
+      description: Stati della partita (`MatchState` del diagramma delle classi).
+      enum: [CREATA, IN_CORSO, SOSPESA, TERMINATA, ANNULLATA]
+    MatchMode:
+      type: string
+      description: Modalità della partita (`MatchMode` del diagramma delle classi).
+      enum: [INDIVIDUALE, SQUADRE]
+    MatchScheduleState:
+      type: string
+      description: Stati dell'incontro programmato (`MatchScheduleState` del diagramma delle classi).
+      enum: [PROGRAMMATO, IN_CORSO, DISPUTATO, FORFAIT, ANNULLATO]
+    StatoGiocoEnum:
+      type: string
+      description: Stati del gioco installato (`GiocoInstallato.stato`).
+      enum: [DISPONIBILE, OCCUPATO, MANUTENZIONE, FUORI_SERVIZIO, DISMESSO]
+    StatoEdgeEnum:
+      type: string
+      description: |
+        Stati del dispositivo edge segnalati dall'edge (`EdgeDevice.stato`). Lato server esiste
+        anche `REVOCATO` (credenziali revocate), che l'edge non pubblica.
+      enum: [ONLINE, OFFLINE, DEGRADATO, GUASTO]
+
+    Contendente:
+      type: object
+      description: Contendente associato a una postazione del gioco.
+      required: [tipo, postazione]
+      properties:
+        participantId:
+          description: Giocatore (`User.id`) o squadra (`Squadra.idSquadra`); assente per gli ospiti.
+          allOf:
+            - $ref: '#/components/schemas/Id'
+        tipo:
+          type: string
+          enum: [GIOCATORE, SQUADRA, OSPITE]
+        playerIds:
+          type: array
+          description: Composizione congelata della squadra (solo per `tipo` SQUADRA).
+          items:
+            $ref: '#/components/schemas/Id'
+        postazione:
+          type: string
+          description: |
+            Postazione del gioco a cui è associato il contendente: `1`, `2`, ... nell'ordine dei
+            contendenti della partita.
+          examples: ['1']
+
+    PunteggioContendente:
+      type: object
+      required: [participantId, punteggio]
+      properties:
+        participantId:
+          description: Contendente; per gli ospiti si usa la postazione.
+          oneOf:
+            - $ref: '#/components/schemas/Id'
+            - type: string
+        punteggio:
+          type: integer
+          format: int32
+
+    # --- Dispositivo edge ---------------------------------------------------------------------
+
+    PresenzaEdge:
+      type: object
+      required: [edgeId, localeId, stato]
+      properties:
+        edgeId:
+          $ref: '#/components/schemas/Id'
+        localeId:
+          $ref: '#/components/schemas/Id'
+        stato:
+          type: string
+          enum: [ONLINE, OFFLINE]
+        timestamp:
+          description: Istante di connessione (assente nel Last Will, pubblicato dal broker).
+          allOf:
+            - $ref: '#/components/schemas/Istante'
+        configurationVersion:
+          type: string
+
+    HeartbeatEdge:
+      type: object
+      required: [edgeId, localeId, timestamp, stato, modalitaOffline, configurationVersion, coda]
+      properties:
+        edgeId:
+          $ref: '#/components/schemas/Id'
+        localeId:
+          $ref: '#/components/schemas/Id'
+        timestamp:
+          $ref: '#/components/schemas/Istante'
+        stato:
+          $ref: '#/components/schemas/StatoEdgeEnum'
+        modalitaOffline:
+          type: boolean
+          description: Vero se l'edge sta operando in modalità autonoma.
+        configurationVersion:
+          type: string
+          description: Versione della configurazione applicata.
+        coda:
+          type: object
+          description: Stato della coda locale di invio.
+          required: [elementiInAttesa, capacita]
+          properties:
+            elementiInAttesa:
+              type: integer
+              format: int32
+              minimum: 0
+            capacita:
+              type: integer
+              format: int32
+              minimum: 1
+            elementoPiuVecchio:
+              $ref: '#/components/schemas/Istante'
+        giochi:
+          type: array
+          description: Stato sintetico dei giochi coordinati.
+          items:
+            type: object
+            required: [gameId, stato]
+            properties:
+              gameId:
+                $ref: '#/components/schemas/Id'
+              stato:
+                $ref: '#/components/schemas/StatoGiocoEnum'
+              matchId:
+                $ref: '#/components/schemas/Id'
+
+    ConfigurazioneEdge:
+      type: object
+      required: [edgeId, localeId, configurationVersion, emessaIl, parametri, giochi]
+      properties:
+        edgeId:
+          $ref: '#/components/schemas/Id'
+        localeId:
+          $ref: '#/components/schemas/Id'
+        configurationVersion:
+          type: string
+          examples: [v14]
+        emessaIl:
+          $ref: '#/components/schemas/Istante'
+        parametri:
+          $ref: '#/components/schemas/ParametriOperativi'
+        giochi:
+          type: array
+          description: Giochi assegnati all'edge. Un gioco dismesso non compare più nell'elenco.
+          items:
+            $ref: '#/components/schemas/GiocoConfigurato'
+
+    ParametriOperativi:
+      type: object
+      description: Parametri operativi dell'edge impostati dall'amministratore di locale (UC-13).
+      properties:
+        intervalloHeartbeatSecondi:
+          type: integer
+          format: int32
+          minimum: 1
+        sogliaAntirimbalzoMs:
+          type: integer
+          format: int32
+          minimum: 0
+          description: Eventi dello stesso sensore più ravvicinati di questa soglia vengono scartati.
+        ritenzioneLocaleGiorni:
+          type: integer
+          format: int32
+          minimum: 1
+          description: Giorni di conservazione locale dei dati già sincronizzati.
+        capacitaCoda:
+          type: integer
+          format: int32
+          minimum: 1
+          description: Numero massimo di elementi nella coda locale; a coda piena non si avviano nuove partite.
+        termineMassimoSospensioneSecondi:
+          type: integer
+          format: int32
+          minimum: 1
+          description: Oltre questo termine una partita sospesa viene annullata.
+        timeoutRispostaServerSecondi:
+          type: integer
+          format: int32
+          minimum: 1
+          description: Attesa massima delle risposte del server prima di passare alla modalità autonoma.
+
+    GiocoConfigurato:
+      type: object
+      description: Gioco installato con le specifiche della sua tipologia.
+      required: [gameId, gameTypeId, codice, stato, numeroContendenti, regolamentoPredefinito, regolamenti, sensori]
+      properties:
+        gameId:
+          $ref: '#/components/schemas/Id'
+        gameTypeId:
+          $ref: '#/components/schemas/Id'
+        nome:
+          type: string
+        codice:
+          type: string
+        label:
+          type: string
+        stato:
+          $ref: '#/components/schemas/StatoGiocoEnum'
+        numeroContendenti:
+          type: integer
+          format: int32
+          minimum: 1
+        modalitaIdentificazione:
+          type: array
+          items:
+            type: string
+            enum: [APP, PIN, PROSSIMITA]
+        prenotazioniAbilitate:
+          type: boolean
+        regolamentoPredefinito:
+          $ref: '#/components/schemas/VersioneRegolamento'
+        regolamenti:
+          type: array
+          description: |
+            Versioni pubblicate del regolamento necessarie all'edge: la predefinita e quelle
+            ancora usate da partite in corso o da incontri di torneo programmati. Per ora l'Edge
+            Service include la versione corrente e quella predefinita del gioco.
+          items:
+            type: object
+            required: [versione, contenuto]
+            properties:
+              versione:
+                $ref: '#/components/schemas/VersioneRegolamento'
+              contenuto:
+                type: string
+                description: |
+                  Regolamento come configurazione: punteggio iniziale, regole evento-effetto
+                  (delta, destinatario, condizione), condizioni di fine e regola di spareggio.
+        sensori:
+          type: array
+          items:
+            $ref: '#/components/schemas/SensoreInstallato'
+        attuatori:
+          type: array
+          items:
+            $ref: '#/components/schemas/AttuatoreInstallato'
+
+    SensoreInstallato:
+      type: object
+      description: Sensore installato sul gioco (`Sensore` del diagramma delle classi).
+      required: [idSensore, tipo, obbligatorio]
+      properties:
+        idSensore:
+          $ref: '#/components/schemas/Id'
+        tipo:
+          type: string
+          description: Tipo di evento prodotto.
+        descrizione:
+          type: string
+        unita:
+          type: string
+          description: Unità di misura del valore, se prevista dalla specifica.
+        obbligatorio:
+          type: boolean
+        emulato:
+          type: boolean
+          description: Vero se al posto del sensore fisico è installato un emulatore (UC-09).
+
+    AttuatoreInstallato:
+      type: object
+      description: Attuatore o display installato sul gioco (`Attuatore` del diagramma delle classi).
+      required: [idAttuatore, tipo]
+      properties:
+        idAttuatore:
+          $ref: '#/components/schemas/Id'
+        tipo:
+          type: string
+          examples: [DISPLAY]
+        descrizione:
+          type: string
+        emulato:
+          type: boolean
+
+    ConfermaConfigurazione:
+      type: object
+      required: [edgeId, configurationVersion, esito, timestamp]
+      properties:
+        edgeId:
+          $ref: '#/components/schemas/Id'
+        configurationVersion:
+          type: string
+        esito:
+          type: string
+          enum: [APPLICATA, RIFIUTATA]
+        motivo:
+          type: string
+        timestamp:
+          $ref: '#/components/schemas/Istante'
+
+    ReplicaGiocatori:
+      type: object
+      required: [versione, generataIl, giocatori]
+      properties:
+        versione:
+          type: string
+        generataIl:
+          $ref: '#/components/schemas/Istante'
+        giocatori:
+          type: array
+          items:
+            type: object
+            required: [playerId, username, stato]
+            properties:
+              playerId:
+                $ref: '#/components/schemas/Id'
+              username:
+                type: string
+                description: Nickname univoco del giocatore.
+              stato:
+                type: string
+                description: Stato dell'account (`UserStatus`).
+                enum: [IN_ATTESA, ATTIVO, SOSPESO, DISABILITATO]
+              credenzialiLocali:
+                type: array
+                items:
+                  type: object
+                  required: [metodo, hash]
+                  properties:
+                    metodo:
+                      type: string
+                      enum: [PIN, PROSSIMITA]
+                    hash:
+                      type: string
+                      description: Hash del PIN o dell'identificativo del supporto di prossimità.
+
+    RinnovoCredenziali:
+      type: object
+      required: [tipo, edgeId, credenziale, validaDal, scadenza, emessaIl]
+      properties:
+        tipo:
+          type: string
+          const: RINNOVO
+        edgeId:
+          $ref: '#/components/schemas/Id'
+        credenziale:
+          type: string
+          description: Nuova credenziale; la precedente resta valida fino alla sua scadenza.
+        validaDal:
+          $ref: '#/components/schemas/Istante'
+        scadenza:
+          $ref: '#/components/schemas/Istante'
+        emessaIl:
+          $ref: '#/components/schemas/Istante'
+
+    RevocaCredenziali:
+      type: object
+      required: [tipo, edgeId, motivo, revocataIl]
+      properties:
+        tipo:
+          type: string
+          const: REVOCA
+        edgeId:
+          $ref: '#/components/schemas/Id'
+        motivo:
+          type: string
+          enum: [DISPOSITIVO_COMPROMESSO, SOSTITUZIONE_DISPOSITIVO, DISMISSIONE_LOCALE]
+        revocataIl:
+          $ref: '#/components/schemas/Istante'
+
+    ConfermaRicezione:
+      type: object
+      required: [edgeId, timestamp, elementi]
+      properties:
+        edgeId:
+          $ref: '#/components/schemas/Id'
+        timestamp:
+          $ref: '#/components/schemas/Istante'
+        configurationVersionAttesa:
+          type: string
+          description: Presente se almeno un elemento è stato rifiutato per configurazione obsoleta.
+        elementi:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [idempotencyKey, esito]
+            properties:
+              idempotencyKey:
+                $ref: '#/components/schemas/IdempotencyKey'
+              esito:
+                type: string
+                enum: [REGISTRATO, DUPLICATO, RIFIUTATO]
+              motivo:
+                type: string
+                enum: [CONFIGURAZIONE_OBSOLETA, PARTITA_INESISTENTE, TORNEO_CHIUSO, DATI_NON_VALIDI]
+                description: |
+                  Motivo del rifiuto, oppure annotazione sull'esito. Con `TORNEO_CHIUSO` l'esito
+                  è `REGISTRATO`: la partita viene registrata ma la classifica non cambia
+                  (UC-31, UC-39). Gli elementi `DATI_NON_VALIDI` restano sull'edge e vengono
+                  segnalati all'amministratore di locale.
+              idAssegnato:
+                description: Identificativo assegnato dal server (es. `EventoPartita.idEvento`).
+                allOf:
+                  - $ref: '#/components/schemas/Id'
+
+    SegnalazioneGuasto:
+      type: object
+      required: [idempotencyKey, segnalazioneId, edgeId, localeId, componente, gravita, statoSegnalazione, rilevataIl]
+      properties:
+        idempotencyKey:
+          $ref: '#/components/schemas/IdempotencyKey'
+        segnalazioneId:
+          $ref: '#/components/schemas/Uuid'
+        edgeId:
+          $ref: '#/components/schemas/Id'
+        localeId:
+          $ref: '#/components/schemas/Id'
+        gameId:
+          description: Gioco interessato (assente per guasti dell'edge non legati a un gioco).
+          allOf:
+            - $ref: '#/components/schemas/Id'
+        componente:
+          type: object
+          required: [tipo]
+          properties:
+            tipo:
+              type: string
+              enum: [SENSORE, ATTUATORE, EDGE]
+            id:
+              description: '`idSensore` o `idAttuatore`; assente per l''edge.'
+              allOf:
+                - $ref: '#/components/schemas/Id'
+        gravita:
+          type: string
+          description: Classificazione della gravità; determina lo stato del dispositivo.
+          enum: [AVVISO, DEGRADATO, GUASTO]
+        statoSegnalazione:
+          type: string
+          description: '`CHIUSA` quando un''anomalia transitoria rientra.'
+          enum: [APERTA, CHIUSA]
+        descrizione:
+          type: string
+        rilevataIl:
+          $ref: '#/components/schemas/Istante'
+        azioni:
+          type: array
+          description: Azioni intraprese dall'edge.
+          items:
+            type: string
+            enum: [GIOCO_IN_MANUTENZIONE, PARTITA_SOSPESA, PARTITA_ANNULLATA]
+
+    # --- Locale -------------------------------------------------------------------------------
+
+    Allarme:
+      type: object
+      required: [allarmeId, localeId, tipo, gravita, stato, apertoIl]
+      properties:
+        allarmeId:
+          $ref: '#/components/schemas/Id'
+        localeId:
+          $ref: '#/components/schemas/Id'
+        edgeId:
+          $ref: '#/components/schemas/Id'
+        gameId:
+          $ref: '#/components/schemas/Id'
+        tipo:
+          type: string
+          enum: [EDGE_OFFLINE, CODA_IN_SATURAZIONE, GUASTO_DISPOSITIVO, DATI_SINCRONIZZAZIONE_RIFIUTATI]
+        gravita:
+          type: string
+          enum: [BASSA, MEDIA, ALTA]
+        stato:
+          type: string
+          enum: [APERTO, RIENTRATO]
+        descrizione:
+          type: string
+        apertoIl:
+          $ref: '#/components/schemas/Istante'
+        rientratoIl:
+          $ref: '#/components/schemas/Istante'
+
+    IncontriProgrammatiLocale:
+      type: object
+      required: [localeId, aggiornatoIl, incontri]
+      properties:
+        localeId:
+          $ref: '#/components/schemas/Id'
+        aggiornatoIl:
+          $ref: '#/components/schemas/Istante'
+        incontri:
+          type: array
+          items:
+            $ref: '#/components/schemas/IncontroProgrammato'
+
+    IncontroProgrammato:
+      type: object
+      description: |
+        Incontro del calendario (`IncontroProgrammato` del diagramma delle classi), con i dati
+        del torneo che l'edge deve imporre alla partita.
+      required: [idIncontro, tournamentId, gameTypeId, regolamentoVersione, contenderIds, localeId, dataOra, stato]
+      properties:
+        idIncontro:
+          $ref: '#/components/schemas/Id'
+        tournamentId:
+          $ref: '#/components/schemas/Id'
+        gameTypeId:
+          $ref: '#/components/schemas/Id'
+        regolamentoVersione:
+          $ref: '#/components/schemas/VersioneRegolamento'
+        modalita:
+          $ref: '#/components/schemas/MatchMode'
+        contenderIds:
+          type: array
+          items:
+            $ref: '#/components/schemas/Id'
+        localeId:
+          $ref: '#/components/schemas/Id'
+        dataOra:
+          $ref: '#/components/schemas/Istante'
+        finestraSvolgimento:
+          type: object
+          description: Fuori da questa finestra l'avvio dell'incontro è respinto.
+          required: [inizio, fine]
+          properties:
+            inizio:
+              $ref: '#/components/schemas/Istante'
+            fine:
+              $ref: '#/components/schemas/Istante'
+        stato:
+          $ref: '#/components/schemas/MatchScheduleState'
+
+    # --- Gioco installato ---------------------------------------------------------------------
+
+    StatoGioco:
+      type: object
+      required: [gameId, edgeId, stato, origine, timestamp]
+      properties:
+        gameId:
+          $ref: '#/components/schemas/Id'
+        edgeId:
+          $ref: '#/components/schemas/Id'
+        stato:
+          $ref: '#/components/schemas/StatoGiocoEnum'
+        matchId:
+          description: Partita in corso, se il gioco è occupato.
+          allOf:
+            - $ref: '#/components/schemas/Id'
+        riservato:
+          type: boolean
+          description: Vero durante una fascia prenotata (UC-42).
+        origine:
+          type: string
+          description: Causa della transizione.
+          enum: [COMANDO, PARTITA, GUASTO, PRENOTAZIONE, CONFIGURAZIONE]
+        motivo:
+          type: string
+        timestamp:
+          $ref: '#/components/schemas/Istante'
+
+    ComandoBase:
+      type: object
+      required: [commandId, tipo, gameId, emessoIl]
+      properties:
+        commandId:
+          $ref: '#/components/schemas/Uuid'
+        tipo:
+          type: string
+          enum: [AVVIA_PARTITA, SOSPENDI_PARTITA, RIPRENDI_PARTITA, TERMINA_PARTITA, ANNULLA_PARTITA, CORREGGI_PUNTEGGIO, CAMBIA_STATO]
+        gameId:
+          $ref: '#/components/schemas/Id'
+        emessoIl:
+          $ref: '#/components/schemas/Istante'
+
+    ComandoAvviaPartita:
+      allOf:
+        - $ref: '#/components/schemas/ComandoBase'
+        - type: object
+          required: [tipo, matchId, modalita, regolamentoVersione, contendenti]
+          properties:
+            tipo:
+              const: AVVIA_PARTITA
+            matchId:
+              $ref: '#/components/schemas/Id'
+            modalita:
+              $ref: '#/components/schemas/MatchMode'
+            regolamentoVersione:
+              $ref: '#/components/schemas/VersioneRegolamento'
+            incontroId:
+              description: Incontro di torneo realizzato dalla partita (UC-29).
+              allOf:
+                - $ref: '#/components/schemas/Id'
+            contendenti:
+              type: array
+              minItems: 1
+              items:
+                $ref: '#/components/schemas/Contendente'
+
+    ComandoSospendiPartita:
+      allOf:
+        - $ref: '#/components/schemas/ComandoBase'
+        - type: object
+          required: [tipo, matchId, motivo]
+          properties:
+            tipo:
+              const: SOSPENDI_PARTITA
+            matchId:
+              $ref: '#/components/schemas/Id'
+            motivo:
+              type: string
+
+    ComandoRiprendiPartita:
+      allOf:
+        - $ref: '#/components/schemas/ComandoBase'
+        - type: object
+          required: [tipo, matchId]
+          properties:
+            tipo:
+              const: RIPRENDI_PARTITA
+            matchId:
+              $ref: '#/components/schemas/Id'
+
+    ComandoTerminaPartita:
+      allOf:
+        - $ref: '#/components/schemas/ComandoBase'
+        - type: object
+          required: [tipo, matchId]
+          properties:
+            tipo:
+              const: TERMINA_PARTITA
+            matchId:
+              $ref: '#/components/schemas/Id'
+            motivo:
+              type: string
+
+    ComandoAnnullaPartita:
+      allOf:
+        - $ref: '#/components/schemas/ComandoBase'
+        - type: object
+          required: [tipo, matchId, motivo]
+          properties:
+            tipo:
+              const: ANNULLA_PARTITA
+            matchId:
+              $ref: '#/components/schemas/Id'
+            motivo:
+              type: string
+
+    ComandoCorreggiPunteggio:
+      allOf:
+        - $ref: '#/components/schemas/ComandoBase'
+        - type: object
+          description: |
+            Inviato dopo la registrazione dell'evento di correzione sul server. Se la partita è
+            in corso, l'edge riparte dal punteggio corretto per gli eventi successivi.
+          required: [tipo, matchId, risultato, punteggi, motivo]
+          properties:
+            tipo:
+              const: CORREGGI_PUNTEGGIO
+            matchId:
+              $ref: '#/components/schemas/Id'
+            risultato:
+              type: string
+            punteggi:
+              type: array
+              items:
+                $ref: '#/components/schemas/PunteggioContendente'
+            motivo:
+              type: string
+
+    ComandoCambiaStato:
+      allOf:
+        - $ref: '#/components/schemas/ComandoBase'
+        - type: object
+          required: [tipo, stato, motivo]
+          properties:
+            tipo:
+              const: CAMBIA_STATO
+            stato:
+              type: string
+              enum: [DISPONIBILE, MANUTENZIONE, FUORI_SERVIZIO]
+            motivo:
+              type: string
+
+    EsitoComando:
+      type: object
+      required: [commandId, tipo, gameId, esito, timestamp]
+      properties:
+        commandId:
+          $ref: '#/components/schemas/Uuid'
+        tipo:
+          type: string
+          enum: [AVVIA_PARTITA, SOSPENDI_PARTITA, RIPRENDI_PARTITA, TERMINA_PARTITA, ANNULLA_PARTITA, CORREGGI_PUNTEGGIO, CAMBIA_STATO]
+        gameId:
+          $ref: '#/components/schemas/Id'
+        esito:
+          type: string
+          enum: [ESEGUITO, DIFFERITO, RIFIUTATO]
+        motivo:
+          type: string
+        timestamp:
+          $ref: '#/components/schemas/Istante'
+
+    ContenutiDisplay:
+      type: object
+      required: [gameId, versione, aggiornatoIl, contenuti]
+      properties:
+        gameId:
+          $ref: '#/components/schemas/Id'
+        versione:
+          type: integer
+          format: int32
+        aggiornatoIl:
+          $ref: '#/components/schemas/Istante'
+        contenuti:
+          type: array
+          description: Contenuti pianificati, già validati per formato e dimensione.
+          items:
+            type: object
+            required: [contenutoId, content, formato, priorita, validoDal, validoAl]
+            properties:
+              contenutoId:
+                $ref: '#/components/schemas/Id'
+              content:
+                type: string
+                description: Testo o riferimento al file multimediale.
+              formato:
+                type: string
+                examples: [image/png]
+              priorita:
+                type: integer
+                format: int32
+              validoDal:
+                $ref: '#/components/schemas/Istante'
+              validoAl:
+                $ref: '#/components/schemas/Istante'
+        contenutoPredefinito:
+          type: string
+          description: Contenuto mostrato quando nessun contenuto è valido.
+
+    PrenotazioniGioco:
+      type: object
+      required: [gameId, aggiornatoIl, prenotazioni]
+      properties:
+        gameId:
+          $ref: '#/components/schemas/Id'
+        aggiornatoIl:
+          $ref: '#/components/schemas/Istante'
+        prenotazioni:
+          type: array
+          items:
+            type: object
+            required: [prenotazioneId, playerId, inizio, fine, stato]
+            properties:
+              prenotazioneId:
+                $ref: '#/components/schemas/Id'
+              playerId:
+                $ref: '#/components/schemas/Id'
+              username:
+                type: string
+              inizio:
+                $ref: '#/components/schemas/Istante'
+              fine:
+                $ref: '#/components/schemas/Istante'
+              stato:
+                type: string
+                enum: [ATTIVA, SCADUTA, ANNULLATA]
+
+    RichiestaIdentificazione:
+      type: object
+      required: [correlationId, gameId, codiceSessione, postazione, metodo, credenziale, richiestaIl]
+      properties:
+        correlationId:
+          $ref: '#/components/schemas/Uuid'
+        gameId:
+          $ref: '#/components/schemas/Id'
+        codiceSessione:
+          type: string
+          description: Codice di sessione mostrato sull'interfaccia locale.
+        postazione:
+          type: string
+        metodo:
+          type: string
+          enum: [PIN, PROSSIMITA]
+        credenziale:
+          type: string
+          description: PIN inserito o identificativo letto dal supporto di prossimità (solo su TLS).
+        richiestaIl:
+          $ref: '#/components/schemas/Istante'
+
+    EsitoIdentificazione:
+      type: object
+      required: [gameId, codiceSessione, postazione, metodo, esito, timestamp]
+      properties:
+        correlationId:
+          description: Presente quando il messaggio risponde a una richiesta dell'edge.
+          allOf:
+            - $ref: '#/components/schemas/Uuid'
+        gameId:
+          $ref: '#/components/schemas/Id'
+        codiceSessione:
+          type: string
+        postazione:
+          type: string
+        metodo:
+          type: string
+          enum: [APP, PIN, PROSSIMITA]
+        esito:
+          type: string
+          description: '`NON_RICONOSCIUTO`: il contendente partecipa come ospite.'
+          enum: [RICONOSCIUTO, NON_RICONOSCIUTO]
+        playerId:
+          $ref: '#/components/schemas/Id'
+        username:
+          type: string
+        timestamp:
+          $ref: '#/components/schemas/Istante'
+
+    RichiestaAvvioPartita:
+      type: object
+      required: [correlationId, gameId, edgeId, modalita, contendenti, richiestaIl]
+      properties:
+        correlationId:
+          $ref: '#/components/schemas/Uuid'
+        gameId:
+          $ref: '#/components/schemas/Id'
+        edgeId:
+          $ref: '#/components/schemas/Id'
+        modalita:
+          $ref: '#/components/schemas/MatchMode'
+        incontroId:
+          description: Incontro di torneo selezionato presso il gioco (UC-29).
+          allOf:
+            - $ref: '#/components/schemas/Id'
+        contendenti:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/Contendente'
+        richiestaIl:
+          $ref: '#/components/schemas/Istante'
+
+    EsitoAvvioPartita:
+      type: object
+      required: [correlationId, gameId, esito, timestamp]
+      properties:
+        correlationId:
+          $ref: '#/components/schemas/Uuid'
+        gameId:
+          $ref: '#/components/schemas/Id'
+        esito:
+          type: string
+          enum: [ACCETTATA, RIFIUTATA]
+        matchId:
+          description: Partita creata (solo se `ACCETTATA`).
+          allOf:
+            - $ref: '#/components/schemas/Id'
+        regolamentoVersione:
+          $ref: '#/components/schemas/VersioneRegolamento'
+        contendenti:
+          type: array
+          description: Contendenti confermati; per i tornei sono quelli imposti dall'incontro.
+          items:
+            $ref: '#/components/schemas/Contendente'
+        motivo:
+          type: string
+          description: Motivo del rifiuto (solo se `RIFIUTATA`).
+          enum:
+            - GIOCO_OCCUPATO
+            - GIOCO_IN_MANUTENZIONE
+            - NUMERO_CONTENDENTI_NON_VALIDO
+            - REGOLAMENTO_NON_PUBBLICATO
+            - INCONTRO_FUORI_FINESTRA
+            - CONTENDENTE_ASSENTE
+        timestamp:
+          $ref: '#/components/schemas/Istante'
+
+    # --- Partita ------------------------------------------------------------------------------
+
+    EventoGioco:
+      type: object
+      description: |
+        Evento di gioco (`EventoPartita` del diagramma delle classi). L'`idEvento` è assegnato
+        dal server e restituito nella conferma (`idAssegnato`).
+      required: [idempotencyKey, matchId, edgeId, gameId, sequenceNumber, timestamp, tipo, conteggiato, configurationVersion]
+      properties:
+        idempotencyKey:
+          $ref: '#/components/schemas/IdempotencyKey'
+        matchId:
+          $ref: '#/components/schemas/Id'
+        edgeId:
+          $ref: '#/components/schemas/Id'
+        gameId:
+          $ref: '#/components/schemas/Id'
+        sensorId:
+          description: Sensore che ha rilevato l'evento (`Sensore.idSensore`).
+          allOf:
+            - $ref: '#/components/schemas/Id'
+        sequenceNumber:
+          type: integer
+          format: int32
+          minimum: 1
+          description: Numero di sequenza assegnato dall'edge, univoco per partita.
+        timestamp:
+          description: Istante di rilevazione assegnato dall'edge.
+          allOf:
+            - $ref: '#/components/schemas/Istante'
+        tipo:
+          type: string
+          description: Tipo di evento dichiarato dalla tipologia di gioco.
+        valore:
+          type: string
+          description: Postazione (`1`, `2`, ...) del contendente a cui si riferisce l'evento.
+          examples: ['1']
+        conteggiato:
+          type: boolean
+          description: |
+            Falso per gli eventi registrati ma esclusi dal punteggio. Indicativo: il server
+            decide da sé quali eventi contare.
+        motivoNonConteggiato:
+          type: string
+          enum: [FUORI_FINESTRA, PARTITA_SOSPESA]
+        configurationVersion:
+          type: string
+          description: Versione della configurazione con cui l'edge ha interpretato l'evento.
+
+    LottoEventiGioco:
+      type: object
+      required: [matchId, edgeId, eventi]
+      properties:
+        matchId:
+          $ref: '#/components/schemas/Id'
+        edgeId:
+          $ref: '#/components/schemas/Id'
+        eventi:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/EventoGioco'
+
+    StatoPartita:
+      type: object
+      required: [idempotencyKey, matchId, gameId, edgeId, stato, modalitaAutonoma, regolamentoVersione, timestamp]
+      properties:
+        idempotencyKey:
+          $ref: '#/components/schemas/IdempotencyKey'
+        matchId:
+          $ref: '#/components/schemas/Id'
+        gameId:
+          $ref: '#/components/schemas/Id'
+        edgeId:
+          $ref: '#/components/schemas/Id'
+        incontroId:
+          $ref: '#/components/schemas/Id'
+        stato:
+          $ref: '#/components/schemas/MatchState'
+        statoPrecedente:
+          $ref: '#/components/schemas/MatchState'
+        motivo:
+          type: string
+        modalitaAutonoma:
+          type: boolean
+        regolamentoVersione:
+          $ref: '#/components/schemas/VersioneRegolamento'
+        timestamp:
+          $ref: '#/components/schemas/Istante'
+
+    TabelloneLive:
+      type: object
+      required: [matchId, gameId, stato, punteggi, aggiornatoIl]
+      properties:
+        matchId:
+          $ref: '#/components/schemas/Id'
+        gameId:
+          $ref: '#/components/schemas/Id'
+        stato:
+          $ref: '#/components/schemas/MatchState'
+        punteggi:
+          type: array
+          items:
+            $ref: '#/components/schemas/PunteggioContendente'
+        turno:
+          description: Contendente di turno, se il regolamento prevede i turni.
+          oneOf:
+            - $ref: '#/components/schemas/Id'
+            - type: string
+        tempoTrascorsoSecondi:
+          type: integer
+          format: int32
+          minimum: 0
+        tempoResiduoSecondi:
+          type: integer
+          format: int32
+          minimum: 0
+        ultimiEventi:
+          type: array
+          maxItems: 10
+          items:
+            type: object
+            required: [sequenceNumber, timestamp, tipo]
+            properties:
+              sequenceNumber:
+                type: integer
+                format: int32
+              timestamp:
+                $ref: '#/components/schemas/Istante'
+              tipo:
+                type: string
+              valore:
+                type: string
+        modalitaAutonoma:
+          type: boolean
+        aggiornatoIl:
+          $ref: '#/components/schemas/Istante'
+
+    RisultatoPartita:
+      type: object
+      required: [idempotencyKey, matchId, gameId, edgeId, dataOra, durata, risultato, esiti, chiusura, regolamentoVersione, terminataIl]
+      properties:
+        idempotencyKey:
+          $ref: '#/components/schemas/IdempotencyKey'
+        matchId:
+          $ref: '#/components/schemas/Id'
+        gameId:
+          $ref: '#/components/schemas/Id'
+        edgeId:
+          $ref: '#/components/schemas/Id'
+        incontroId:
+          description: Incontro di torneo; se presente il risultato aggiorna la classifica.
+          allOf:
+            - $ref: '#/components/schemas/Id'
+        dataOra:
+          description: Istante di inizio della partita (`Partita.dataOra`).
+          allOf:
+            - $ref: '#/components/schemas/Istante'
+        durata:
+          type: integer
+          format: int32
+          description: Durata della partita in secondi (`Partita.durata`).
+        risultato:
+          type: string
+          description: Risultato sintetico (`Partita.risultato`).
+        esiti:
+          type: array
+          items:
+            type: object
+            required: [participantId, punteggio, esito]
+            properties:
+              participantId:
+                oneOf:
+                  - $ref: '#/components/schemas/Id'
+                  - type: string
+              punteggio:
+                type: integer
+                format: int32
+              esito:
+                type: string
+                enum: [VITTORIA, SCONFITTA, PAREGGIO]
+              posizione:
+                type: integer
+                format: int32
+                minimum: 1
+        spareggioApplicato:
+          type: boolean
+          description: Vero se la parità è stata risolta con la regola di spareggio del regolamento.
+        chiusura:
+          type: string
+          enum: [AUTOMATICA, MANUALE]
+        condizioneFine:
+          type: string
+        regolamentoVersione:
+          $ref: '#/components/schemas/VersioneRegolamento'
+        modalitaAutonoma:
+          type: boolean
+        terminataIl:
+          $ref: '#/components/schemas/Istante'

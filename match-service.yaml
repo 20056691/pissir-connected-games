@@ -1,0 +1,878 @@
+openapi: 3.0.3
+info:
+  title: PISSIR - Match Service API
+  version: 1.0.0
+  description: |
+    API REST del microservizio **Match Service**: ciclo di vita delle partite (avvio, sospensione,
+    ripresa, termine, annullamento, correzione del punteggio) e registrazione degli eventi di gioco.
+
+    Gli endpoint corrispondono ai metodi dei controller `MatchController` e `MatchEventController`
+    del diagramma delle classi di implementazione.
+
+    ## Calcolo del punteggio
+    Il punteggio è calcolato dal server a partire dagli eventi, con il regolamento congelato
+    all'avvio della partita:
+    - ogni contendente parte da `punteggioIniziale`;
+    - il `valore` di un evento di gioco è la postazione (`1`, `2`, ...) del contendente, cioè la
+      sua posizione in `participantIds`;
+    - ogni regola con lo stesso `evento` assegna `delta` a quel contendente (`destinatario`
+      `STESSO`, predefinito) oppure a tutti gli altri (`AVVERSARIO`); le regole con `condizione`
+      non sono ancora interpretate;
+    - contano solo gli eventi tra l'avvio e il termine, fuori dalle sospensioni;
+    - a fine partita vince il punteggio più alto; in parità decide `spareggio`
+      (`PRIMO_A_SEGNARE` o `ULTIMO_A_SEGNARE`), altrimenti è pareggio.
+
+    Sospensione, ripresa, correzione, termine e annullamento sono registrati come eventi della
+    partita con i tipi riservati `SOSPENSIONE`, `RIPRESA`, `CORREZIONE`, `TERMINE` e
+    `ANNULLAMENTO`, che l'edge non può usare.
+
+    ## Allineamento con l'implementazione
+    - Campi aggiunti rispetto al diagramma: `incontroId` in `CreateMatchRequest` e
+      `MatchResponse`; `partecipanti` in `MatchResponse`, con `punteggio` ed `esito` di ogni
+      contendente.
+    - Endpoint aggiunto: `POST /matches/import`, per le partite giocate offline (UC-38, UC-39).
+    - I comandi verso il gioco (avvio, termine, sospensione, ripresa, annullamento, correzione)
+      sono inviati all'Edge Service, che li pubblica via MQTT; per le partite di torneo il
+      risultato aggiorna la classifica nel Tournament Service.
+    - Oltre ai JWT degli utenti e degli edge sono accettati, in sola lettura, i token di
+      servizio degli altri microservizi (ruolo `SERVIZIO`).
+servers:
+  - url: http://localhost:8083/api
+    description: Ambiente locale di sviluppo
+tags:
+  - name: MatchController
+    description: Partite e relativo ciclo di vita.
+  - name: MatchEventController
+    description: Eventi di gioco rilevati durante le partite.
+security:
+  - bearerAuth: []
+
+paths:
+  /matches:
+    post:
+      tags: [MatchController]
+      operationId: createMatch
+      summary: Avvia una partita
+      description: |
+        Crea e avvia una partita su un gioco installato `DISPONIBILE` e senza partite in corso
+        o sospese. Al momento della creazione vengono congelati il regolamento applicato e la
+        composizione delle squadre (lette dallo User Service, con almeno due membri); la
+        partita passa nello stato `IN_CORSO` e l'edge riceve il comando di avvio, dopo il quale
+        segnala il gioco come `OCCUPATO`. I contendenti indicati con `null` partecipano come
+        ospiti.
+
+        Con `incontroId` la partita realizza un incontro di torneo: contendenti, locale,
+        tipologia, finestra di svolgimento e versione del regolamento sono quelli del torneo.
+
+        Ruolo richiesto: utente autenticato che vede il locale del gioco; non ammesso con un
+        token di servizio.
+
+        Casi d'uso: UC-19 AvvioPartita, UC-29 PartitaDiTorneo.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateMatchRequest'
+      responses:
+        '201':
+          description: Partita creata e in corso.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchResponse'
+        '400':
+          description: Numero di contendenti non ammesso dalla tipologia di gioco, o dati non validi.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Token di servizio (accesso in sola lettura).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Gioco inesistente o di un locale privato non visibile all'utente.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: |
+            Gioco occupato o non disponibile, regolamento non pubblicato, oppure incontro di
+            torneo non giocabile: incontro non da disputare, torneo non in corso, fuori dalla
+            finestra di svolgimento, gioco di un'altra tipologia o di un altro locale.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    get:
+      tags: [MatchController]
+      operationId: getMatches
+      summary: Ricerca le partite
+      description: |
+        Restituisce le partite che soddisfano i filtri indicati. Usato per lo storico personale
+        del giocatore e per la consultazione delle partite di un gioco. Le partite annullate
+        sono restituite con stato `ANNULLATA`; le partite giocate come ospite non compaiono
+        nello storico personale.
+
+        Casi d'uso: UC-32 ConsultazioneStoricoPartite, UC-23 MonitoraggioPartitaTempoReale.
+      parameters:
+        - name: playerId
+          in: query
+          required: false
+          description: Filtra le partite a cui ha partecipato il giocatore, anche come membro di una squadra.
+          schema:
+            type: integer
+            format: int64
+        - name: gameId
+          in: query
+          required: false
+          description: Filtra per gioco installato.
+          schema:
+            type: integer
+            format: int64
+        - name: incontroId
+          in: query
+          required: false
+          description: Filtra per incontro di torneo programmato.
+          schema:
+            type: integer
+            format: int64
+        - name: stato
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/MatchState'
+        - name: modalita
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/MatchMode'
+        - name: dataInizio
+          in: query
+          required: false
+          description: Restituisce le partite iniziate a partire da questo istante.
+          schema:
+            type: string
+            format: date-time
+        - name: dataFine
+          in: query
+          required: false
+          description: Restituisce le partite iniziate entro questo istante.
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Elenco delle partite (vuoto se nessuna partita soddisfa i filtri).
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/MatchResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /matches/import:
+    post:
+      tags: [MatchController]
+      operationId: importMatch
+      summary: Importa una partita giocata offline
+      description: |
+        Endpoint aggiunto rispetto al diagramma. Registra una partita già conclusa (`TERMINATA`
+        o `ANNULLATA`) che l'edge ha gestito in autonomia mentre era offline, con i suoi eventi.
+        È invocato dall'Edge Service durante la sincronizzazione (`POST /edges/{id}/sync`), con
+        un JWT a nome dell'edge del gioco.
+
+        Il server ricalcola punteggi ed esiti dagli eventi, come per le partite online. La
+        versione del regolamento è quella indicata dall'edge, altrimenti quella del torneo o la
+        corrente. Una partita sullo stesso gioco e con lo stesso istante di inizio è già stata
+        sincronizzata (`409`). Le partite di torneo aggiornano la classifica.
+
+        Casi d'uso: UC-38 PartitaOffline, UC-39 SincronizzazioneDatiOffline.
+      security:
+        - edgeAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImportMatchRequest'
+      responses:
+        '201':
+          description: Partita importata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Il dispositivo edge non coordina il gioco della partita.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Gioco inesistente.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Partita già sincronizzata, oppure incontro di torneo non più giocabile.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /matches/{id}:
+    parameters:
+      - $ref: '#/components/parameters/MatchId'
+    get:
+      tags: [MatchController]
+      operationId: getMatch
+      summary: Restituisce una partita
+      description: |
+        Restituisce lo stato corrente di una partita, oppure il risultato finale se già terminata.
+
+        Casi d'uso: UC-23 MonitoraggioPartitaTempoReale, UC-32 ConsultazioneStoricoPartite.
+      responses:
+        '200':
+          description: Dati della partita.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Partita di un locale privato non accessibile all'utente.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /matches/{id}/end:
+    parameters:
+      - $ref: '#/components/parameters/MatchId'
+    post:
+      tags: [MatchController]
+      operationId: endMatch
+      summary: Termina una partita
+      description: |
+        Conclude la partita: blocca l'acquisizione di nuovi eventi, calcola punteggi, risultato
+        (es. `10-7`) ed esiti (applicando in caso di parità la regola di spareggio del
+        regolamento) e porta la partita nello stato `TERMINATA`. `durata` è il numero di secondi
+        dall'avvio al termine, sospensioni comprese. L'edge riceve il comando di termine e
+        riporta il gioco disponibile. Se la partita appartiene a un torneo, il risultato
+        aggiorna la classifica.
+
+        Invocato dal dispositivo edge al verificarsi della condizione di fine, oppure
+        dall'amministratore di locale per una chiusura manuale anticipata.
+
+        Casi d'uso: UC-22 TerminePartita.
+      security:
+        - bearerAuth: []
+        - edgeAuth: []
+      responses:
+        '200':
+          description: Partita terminata con risultato registrato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: La partita non è in corso né sospesa.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /matches/{id}/score:
+    parameters:
+      - $ref: '#/components/parameters/MatchId'
+    put:
+      tags: [MatchController]
+      operationId: correctScore
+      summary: Corregge il punteggio di una partita
+      description: |
+        Registra un evento di correzione a nome dell'operatore (con risultato e motivo) e
+        ricalcola punteggi ed esiti: la correzione sostituisce i punteggi. Gli eventi originali
+        non vengono cancellati. Il display riceve il punteggio corretto tramite l'edge, la
+        classifica del torneo viene aggiornata e le statistiche lo recepiscono al ricalcolo
+        successivo.
+
+        Ruolo richiesto: amministratore di locale (`LOCALE`) sul locale della partita, entro
+        il termine consentito (24 ore dal termine, configurabile); oltre il termine è
+        necessario l'amministratore di piattaforma.
+
+        Casi d'uso: UC-24 CorrezionePunteggio.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CorrectScoreRequest'
+      responses:
+        '200':
+          description: Punteggio corretto.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Attore non autorizzato sul locale, oppure richiesta oltre il termine consentito.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Partita appartenente a un torneo già chiuso, oppure partita annullata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /matches/{id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/MatchId'
+    post:
+      tags: [MatchController]
+      operationId: cancelMatch
+      summary: Annulla una partita
+      description: |
+        Porta la partita nello stato `ANNULLATA` e invia all'edge il comando di annullamento.
+        La partita viene esclusa dalle statistiche e dalle classifiche, ma lo storico e gli
+        eventi sono conservati.
+
+        Ruolo richiesto: amministratore di locale (`LOCALE`) sul locale della partita.
+
+        Casi d'uso: UC-24 CorrezionePunteggio, UC-22 TerminePartita, UC-25 SospensioneRipresaPartita.
+      responses:
+        '200':
+          description: Partita annullata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Partita già annullata, oppure appartenente a un torneo già chiuso.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /matches/{id}/suspend:
+    parameters:
+      - $ref: '#/components/parameters/MatchId'
+    post:
+      tags: [MatchController]
+      operationId: suspendMatch
+      summary: Sospende una partita
+      description: |
+        Sospende temporaneamente la partita: il cronometro viene arrestato e l'acquisizione
+        degli eventi di gioco sospesa. Gli eventi rilevati durante la sospensione vengono
+        registrati ma non conteggiati. Oltre il termine massimo di sospensione (15 minuti,
+        configurabile) la partita viene annullata. L'edge riceve il comando di sospensione.
+
+        Ruolo richiesto: amministratore di locale (`LOCALE`) sul locale della partita.
+
+        Casi d'uso: UC-25 SospensioneRipresaPartita.
+      responses:
+        '200':
+          description: Partita sospesa.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: La partita non è nello stato `IN_CORSO`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /matches/{id}/resume:
+    parameters:
+      - $ref: '#/components/parameters/MatchId'
+    post:
+      tags: [MatchController]
+      operationId: resumeMatch
+      summary: Riprende una partita sospesa
+      description: |
+        Riprende la partita dal punto di sospensione e riavvia il cronometro; l'edge riceve il
+        comando di ripresa.
+
+        Ruolo richiesto: amministratore di locale (`LOCALE`) sul locale della partita.
+
+        Casi d'uso: UC-25 SospensioneRipresaPartita.
+      responses:
+        '200':
+          description: Partita ripresa.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: La partita non è nello stato `SOSPESA` (ad esempio perché annullata per superamento del termine massimo).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /matches/{matchId}/events:
+    parameters:
+      - $ref: '#/components/parameters/MatchIdForEvents'
+    post:
+      tags: [MatchEventController]
+      operationId: createEvent
+      summary: Registra un evento di gioco
+      description: |
+        Registra un evento rilevato da un sensore e già interpretato dall'edge (numero di sequenza
+        e istante di rilevazione assegnati dall'edge). L'evento viene registrato in modo definitivo.
+
+        Gli eventi fuori dalla finestra della partita o rilevati durante una sospensione vengono
+        registrati ma non conteggiati. Gli eventi duplicati (stesso `sequenceNumber` per la
+        stessa partita) vengono scartati. I tipi di evento riservati al server sono rifiutati.
+
+        Invocato dal dispositivo edge che coordina il gioco della partita, di solito tramite
+        l'Edge Service, che riceve gli eventi via MQTT.
+
+        Casi d'uso: UC-20 RegistrazioneEventoGioco, UC-37 TrasmissioneEventiServer.
+      security:
+        - edgeAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateMatchEventRequest'
+      responses:
+        '201':
+          description: Evento registrato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchEventResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Il dispositivo edge non coordina il gioco della partita.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Partita inesistente.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Evento duplicato, già registrato per la partita.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    get:
+      tags: [MatchEventController]
+      operationId: getEvents
+      summary: Elenca gli eventi di una partita
+      description: |
+        Restituisce la cronologia degli eventi di una partita ordinata per numero di sequenza,
+        incluse le eventuali correzioni.
+
+        Casi d'uso: UC-23 MonitoraggioPartitaTempoReale, UC-24 CorrezionePunteggio,
+        UC-32 ConsultazioneStoricoPartite.
+      responses:
+        '200':
+          description: Cronologia degli eventi della partita.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/MatchEventResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Partita inesistente.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /events/{id}:
+    parameters:
+      - $ref: '#/components/parameters/EventId'
+    get:
+      tags: [MatchEventController]
+      operationId: getEvent
+      summary: Restituisce un evento di gioco
+      description: |
+        Restituisce il dettaglio di un singolo evento di gioco.
+
+        Casi d'uso: UC-32 ConsultazioneStoricoPartite.
+      responses:
+        '200':
+          description: Dettaglio dell'evento.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchEventResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Token JWT della piattaforma rilasciato dallo User Service, con login locale o federato
+        (OpenID Connect), oppure token di servizio di un altro microservizio (issuer
+        `connectedgames-service`, ruolo `SERVIZIO`, sola lettura).
+    edgeAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Credenziale del dispositivo edge rilasciata dall'Edge Service in fase di provisioning
+        (UC-07): JWT con issuer `connectedgames-edge-service` e claim `edgeId`, che deve essere
+        l'edge del gioco della partita.
+
+  parameters:
+    MatchId:
+      name: id
+      in: path
+      required: true
+      description: Identificativo della partita.
+      schema:
+        type: integer
+        format: int64
+    MatchIdForEvents:
+      name: matchId
+      in: path
+      required: true
+      description: Identificativo della partita.
+      schema:
+        type: integer
+        format: int64
+    EventId:
+      name: id
+      in: path
+      required: true
+      description: Identificativo dell'evento.
+      schema:
+        type: integer
+        format: int64
+
+  responses:
+    BadRequest:
+      description: Richiesta non valida (dati mancanti o non conformi).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: Token assente, non valido o scaduto.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: L'utente autenticato non ha i permessi necessari.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Risorsa non trovata.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    CreateMatchRequest:
+      type: object
+      required: [gameId, modalita, participantIds]
+      properties:
+        gameId:
+          type: integer
+          format: int64
+          example: 101
+        modalita:
+          $ref: '#/components/schemas/MatchMode'
+        participantIds:
+          type: array
+          description: |
+            Identificativi dei contendenti (giocatori o squadre, secondo la modalità), nell'ordine
+            delle postazioni `1`, `2`, ...; un valore `null` è un ospite (solo in modalità
+            `INDIVIDUALE`).
+          items:
+            type: integer
+            format: int64
+            nullable: true
+          example: [42, 57]
+        incontroId:
+          type: integer
+          format: int64
+          description: Aggiunto rispetto al diagramma. Incontro di torneo che la partita realizza (UC-29).
+          example: 314
+
+    MatchResponse:
+      type: object
+      properties:
+        idPartita:
+          type: integer
+          format: int64
+          example: 9001
+        gameId:
+          type: integer
+          format: int64
+          example: 101
+        dataOra:
+          type: string
+          format: date-time
+          example: '2026-10-09T18:30:00Z'
+        durata:
+          type: integer
+          format: int32
+          description: Durata della partita in secondi.
+          example: 600
+        risultato:
+          type: string
+          description: Punteggi nell'ordine delle postazioni, separati da `-`.
+          example: '10-7'
+        modalita:
+          $ref: '#/components/schemas/MatchMode'
+        stato:
+          $ref: '#/components/schemas/MatchState'
+        incontroId:
+          type: integer
+          format: int64
+          description: Aggiunto rispetto al diagramma. Assente se la partita non è di torneo.
+          example: 314
+        partecipanti:
+          type: array
+          description: Aggiunto rispetto al diagramma. Contendenti nell'ordine delle postazioni.
+          items:
+            $ref: '#/components/schemas/PartecipantePartita'
+
+    PartecipantePartita:
+      type: object
+      description: |
+        Contendente di una partita, con la composizione congelata all'avvio. `punteggio` ed
+        `esito` sono aggiunti rispetto al diagramma.
+      properties:
+        idPartecipante:
+          type: integer
+          format: int64
+          example: 7001
+        participantId:
+          type: integer
+          format: int64
+          nullable: true
+          description: Giocatore o squadra; assente per un ospite.
+          example: 42
+        playerIds:
+          type: array
+          description: Giocatori del contendente (il giocatore stesso, oppure i membri della squadra).
+          items:
+            type: integer
+            format: int64
+          example: [42]
+        punteggio:
+          type: integer
+          format: int32
+          example: 10
+        esito:
+          type: string
+          enum: [VITTORIA, SCONFITTA, PAREGGIO]
+          description: Valorizzato a partita terminata.
+          example: VITTORIA
+
+    ImportMatchRequest:
+      type: object
+      description: Aggiunto rispetto al diagramma. Partita giocata offline sull'edge (UC-38, UC-39).
+      required: [gameId, modalita, dataOra, durata, stato, partecipanti]
+      properties:
+        gameId:
+          type: integer
+          format: int64
+          example: 101
+        incontroId:
+          type: integer
+          format: int64
+          example: 314
+        modalita:
+          $ref: '#/components/schemas/MatchMode'
+        dataOra:
+          type: string
+          format: date-time
+          description: Istante di inizio sull'edge; con `gameId` identifica la partita.
+          example: '2026-10-09T18:30:00Z'
+        durata:
+          type: integer
+          format: int32
+          description: Durata in secondi.
+          example: 600
+        stato:
+          type: string
+          enum: [TERMINATA, ANNULLATA]
+          example: TERMINATA
+        regolamentoVersione:
+          type: integer
+          format: int32
+          description: Versione del regolamento usata dall'edge.
+          example: 2
+        partecipanti:
+          type: array
+          description: Contendenti nell'ordine delle postazioni, con `participantId` e `playerIds`.
+          items:
+            $ref: '#/components/schemas/PartecipantePartita'
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/CreateMatchEventRequest'
+
+    CreateMatchEventRequest:
+      type: object
+      required: [timestamp, sequenceNumber, tipo]
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+          description: Istante di rilevazione assegnato dall'edge.
+          example: '2026-10-09T18:32:15Z'
+        sequenceNumber:
+          type: integer
+          format: int32
+          description: Numero di sequenza assegnato dall'edge, univoco per partita.
+          example: 17
+        tipo:
+          type: string
+          description: Tipo di evento dichiarato dalla tipologia di gioco (non uno dei tipi riservati al server).
+          example: GOAL
+        valore:
+          type: string
+          description: Postazione (`1`, `2`, ...) del contendente a cui si riferisce l'evento.
+          example: '1'
+
+    MatchEventResponse:
+      type: object
+      properties:
+        idEvento:
+          type: integer
+          format: int64
+          example: 50123
+        matchId:
+          type: integer
+          format: int64
+          example: 9001
+        timestamp:
+          type: string
+          format: date-time
+          example: '2026-10-09T18:32:15Z'
+        sequenceNumber:
+          type: integer
+          format: int32
+          example: 17
+        tipo:
+          type: string
+          description: Tipo di evento; per gli eventi registrati dal server è uno dei tipi riservati.
+          example: GOAL
+        valore:
+          type: string
+          example: '1'
+
+    CorrectScoreRequest:
+      type: object
+      required: [risultato, motivo]
+      properties:
+        risultato:
+          type: string
+          description: Punteggi corretti nell'ordine delle postazioni, separati da `-`.
+          example: '10-8'
+        motivo:
+          type: string
+          description: Motivazione della correzione, tracciata nell'evento di correzione.
+          example: Goal non rilevato dal sensore della porta B.
+
+    MatchState:
+      type: string
+      enum: [CREATA, IN_CORSO, SOSPESA, TERMINATA, ANNULLATA]
+
+    MatchMode:
+      type: string
+      enum: [INDIVIDUALE, SQUADRE]
+
+    ErrorResponse:
+      type: object
+      description: Formato comune delle risposte di errore (non presente nel diagramma delle classi).
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        status:
+          type: integer
+          format: int32
+          example: 404
+        error:
+          type: string
+          example: Not Found
+        message:
+          type: string
+          example: Risorsa non trovata.
+        path:
+          type: string
+          example: /api/matches/9001

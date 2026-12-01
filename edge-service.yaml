@@ -1,0 +1,607 @@
+openapi: 3.0.3
+info:
+  title: PISSIR - Edge Service API
+  version: 1.0.0
+  description: |
+    API REST del microservizio **Edge Service**: registrazione dei dispositivi edge,
+    consultazione del loro stato e sincronizzazione dei dati raccolti in modalità offline.
+
+    Gli endpoint corrispondono ai metodi del controller `EdgeController` del diagramma delle
+    classi di implementazione. La trasmissione degli eventi in tempo reale avviene via MQTT
+    (`MQTTPublisher` / `MQTTSubscriber`) ed è descritta in `asyncapi-server-edge.yaml`.
+
+    ## Allineamento con l'implementazione
+    - La credenziale del dispositivo è un JWT (issuer `connectedgames-edge-service`, claim
+      `edgeId`, validità predefinita 90 giorni) restituito alla registrazione in
+      `EdgeStatusResponse` (`credenziale`, `scadenzaCredenziale`, aggiunti rispetto al diagramma).
+    - Endpoint aggiunti rispetto al diagramma: `POST` e `DELETE /edges/{id}/credentials`
+      (rinnovo e revoca, con lo stato `REVOCATO`) e `POST /games/{gameId}/commands` (comandi
+      degli altri microservizi verso il gioco).
+    - `Partita` della sincronizzazione ha in più `regolamentoVersione` e `partecipanti`.
+    - Le partite offline sono importate nel Match Service con `POST /matches/import`; gli
+      eventi di partite già note sono inoltrati con `POST /matches/{matchId}/events`.
+servers:
+  - url: http://localhost:8086/api
+    description: Ambiente locale di sviluppo
+tags:
+  - name: EdgeController
+    description: Dispositivi edge e sincronizzazione dei dati offline.
+security:
+  - bearerAuth: []
+
+paths:
+  /edges:
+    post:
+      tags: [EdgeController]
+      operationId: registerEdge
+      summary: Registra un dispositivo edge
+      description: |
+        Registra un dispositivo edge nel locale indicato e ne genera la credenziale con
+        scadenza, restituita in `credenziale` e `scadenzaCredenziale`, che permette al
+        dispositivo di collegarsi al server centrale a nome del locale. Il dispositivo nasce
+        `OFFLINE`. La configurazione del locale è pubblicata sul broker MQTT come messaggio
+        retained, al controllo periodico e quando il dispositivo annuncia la propria presenza,
+        quindi il dispositivo la riceve al primo collegamento.
+
+        Ruolo richiesto: amministratore di piattaforma (`PIATTAFORMA`).
+
+        Casi d'uso: UC-07 ProvisioningEdge.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterEdgeRequest'
+      responses:
+        '201':
+          description: Dispositivo edge registrato e associato al locale.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EdgeStatusResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Locale inesistente.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Dispositivo edge già registrato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /edges/{id}/status:
+    parameters:
+      - $ref: '#/components/parameters/EdgeId'
+    get:
+      tags: [EdgeController]
+      operationId: getEdgeStatus
+      summary: Restituisce lo stato di un dispositivo edge
+      description: |
+        Restituisce lo stato del dispositivo edge e l'indicazione della modalità offline.
+        Un edge di cui mancano gli heartbeat periodici (oltre 90 secondi, configurabile) viene
+        marcato come `OFFLINE`; un edge con le credenziali revocate è `REVOCATO`.
+
+        Ruolo richiesto: amministratore di piattaforma (`PIATTAFORMA`) oppure amministratore
+        di locale (`LOCALE`) sul locale del dispositivo.
+
+        Casi d'uso: UC-40 MonitoraggioPiattaforma, UC-13 ConfigurazioneEdge.
+      responses:
+        '200':
+          description: Stato del dispositivo edge.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EdgeStatusResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /edges/{id}/sync:
+    parameters:
+      - $ref: '#/components/parameters/EdgeId'
+    post:
+      tags: [EdgeController]
+      operationId: synchronize
+      summary: Sincronizza i dati raccolti offline
+      description: |
+        Invia al server centrale, in ordine, le partite e gli eventi accodati dall'edge durante
+        l'assenza di connettività. Prima si verifica che la versione della configurazione sia
+        quella corrente (calcolata dal contenuto della configurazione).
+
+        - Le partite offline sono importate nel Match Service (`POST /matches/import`), con gli
+          eventi il cui `matchId` è l'`idPartita` locale della partita; una partita sullo stesso
+          gioco e con lo stesso istante di inizio è un duplicato.
+        - Gli altri eventi appartengono a partite già note al server e sono inoltrati al Match
+          Service; un `sequenceNumber` già registrato è un duplicato.
+
+        Il Match Service aggiorna le classifiche dei tornei interessati; le statistiche recepiscono
+        i nuovi dati al ricalcolo successivo. Al termine l'edge risulta `ONLINE` e non più in
+        modalità offline.
+
+        La risposta riporta il conteggio degli elementi sincronizzati, duplicati e rifiutati;
+        l'edge marca come sincronizzati gli elementi confermati e rilascia la coda. In caso di
+        interruzione l'invio riprende dal primo elemento non confermato.
+
+        Invocato dal dispositivo edge.
+
+        Casi d'uso: UC-39 SincronizzazioneDatiOffline, UC-38 PartitaOffline,
+        UC-37 TrasmissioneEventiServer.
+      security:
+        - edgeAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SynchronizationRequest'
+      responses:
+        '200':
+          description: Sincronizzazione elaborata (anche parzialmente, vedi i contatori).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SynchronizationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Credenziali del dispositivo assenti, scadute o revocate.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Il dispositivo autenticato non corrisponde all'edge indicato nel percorso.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: |
+            Versione della configurazione obsoleta: l'edge deve allineare la configurazione
+            replicata e ripetere l'invio.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /edges/{id}/credentials:
+    parameters:
+      - $ref: '#/components/parameters/EdgeId'
+    post:
+      tags: [EdgeController]
+      operationId: regenerateCredentials
+      summary: Genera una nuova credenziale per il dispositivo
+      description: |
+        Endpoint aggiunto rispetto al diagramma. Genera una nuova credenziale per il
+        dispositivo: credenziale scaduta, rinnovo periodico o dispositivo sostituito. Ammesso
+        anche dopo una revoca, che viene così annullata. La credenziale è restituita e
+        pubblicata anche sul topic MQTT `credenziali` dell'edge, così un dispositivo collegato la
+        riceve senza interruzioni.
+
+        Ruolo richiesto: amministratore di piattaforma (`PIATTAFORMA`).
+
+        Casi d'uso: UC-07 ProvisioningEdge.
+      responses:
+        '200':
+          description: Nuova credenziale generata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EdgeStatusResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [EdgeController]
+      operationId: revokeCredentials
+      summary: Revoca le credenziali del dispositivo
+      description: |
+        Endpoint aggiunto rispetto al diagramma. Revoca le credenziali del dispositivo, che
+        passa nello stato `REVOCATO`: l'Edge Service ne rifiuta la sincronizzazione e smette di
+        pubblicargli la configurazione. La revoca è comunicata sul topic MQTT `credenziali`.
+        Gli altri microservizi accettano il JWT revocato fino alla sua scadenza.
+
+        Ruolo richiesto: amministratore di piattaforma (`PIATTAFORMA`).
+
+        Casi d'uso: UC-07 ProvisioningEdge.
+      parameters:
+        - name: motivo
+          in: query
+          required: false
+          description: Motivo della revoca (predefinito `DISPOSITIVO_COMPROMESSO`).
+          schema:
+            type: string
+            enum: [DISPOSITIVO_COMPROMESSO, SOSTITUZIONE_DISPOSITIVO, DISMISSIONE_LOCALE]
+      responses:
+        '200':
+          description: Credenziali revocate.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EdgeStatusResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /games/{gameId}/commands:
+    parameters:
+      - name: gameId
+        in: path
+        required: true
+        description: Identificativo del gioco installato a cui è destinato il comando.
+        schema:
+          type: integer
+          format: int64
+    post:
+      tags: [EdgeController]
+      operationId: sendCommand
+      summary: Invia un comando al gioco
+      description: |
+        Endpoint aggiunto rispetto al diagramma. Pubblica il comando sul topic MQTT `comandi`
+        del gioco, con una validità di un'ora, e restituisce il `commandId` assegnato. L'esito lo
+        riporta l'edge sul topic `comandi/esito`. Lo usano il Match Service (avvio, sospensione,
+        ripresa, termine, annullamento, correzione del punteggio) e il Game Service (cambio di
+        stato).
+
+        Ruolo richiesto: token di servizio di un altro microservizio (`SERVIZIO`).
+
+        Casi d'uso: UC-14 CambioStatoGioco, UC-19 AvvioPartita, UC-22 TerminePartita,
+        UC-24 CorrezionePunteggio, UC-25 SospensioneRipresaPartita.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommandRequest'
+      responses:
+        '202':
+          description: Comando pubblicato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommandAcceptedResponse'
+        '400':
+          description: Corpo non valido o tipo di comando sconosciuto.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Gioco inesistente.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: L'edge del gioco non è registrato oppure ha le credenziali revocate.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: Broker MQTT non raggiungibile.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Token JWT della piattaforma rilasciato dallo User Service, con login locale o federato
+        (OpenID Connect), oppure token di servizio di un altro microservizio (issuer
+        `connectedgames-service`, ruolo `SERVIZIO`).
+    edgeAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Credenziale del dispositivo edge rilasciata in fase di provisioning (UC-07): JWT con
+        issuer `connectedgames-edge-service` e claim `edgeId`.
+
+  parameters:
+    EdgeId:
+      name: id
+      in: path
+      required: true
+      description: Identificativo del dispositivo edge.
+      schema:
+        type: integer
+        format: int64
+
+  responses:
+    BadRequest:
+      description: Richiesta non valida (dati mancanti o non conformi).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: Token assente, non valido o scaduto.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: L'utente autenticato non ha i permessi necessari.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Risorsa non trovata.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    RegisterEdgeRequest:
+      type: object
+      required: [edgeId, localeId]
+      properties:
+        edgeId:
+          type: integer
+          format: int64
+          example: 5
+        localeId:
+          type: integer
+          format: int64
+          example: 12
+
+    EdgeStatusResponse:
+      type: object
+      properties:
+        edgeId:
+          type: integer
+          format: int64
+          example: 5
+        stato:
+          type: string
+          description: |
+            Stato del dispositivo: `ONLINE`, `OFFLINE`, `DEGRADATO`, `GUASTO` oppure `REVOCATO`
+            (aggiunto rispetto al diagramma, credenziali revocate).
+          example: ONLINE
+        modalitaOffline:
+          type: boolean
+          example: false
+        credenziale:
+          type: string
+          description: |
+            Aggiunto rispetto al diagramma. JWT del dispositivo, da usare come `edgeAuth`;
+            presente solo quando viene generato (registrazione e rinnovo).
+          example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+        scadenzaCredenziale:
+          type: string
+          format: date-time
+          description: Aggiunto rispetto al diagramma. Scadenza della credenziale.
+          example: '2027-01-14T10:00:00Z'
+
+    CommandRequest:
+      type: object
+      description: |
+        Aggiunto rispetto al diagramma. Comando per il gioco: `tipo` più i campi del comando
+        descritti in `asyncapi-server-edge.yaml` (topic `comandi`).
+      required: [tipo]
+      properties:
+        tipo:
+          type: string
+          enum: [AVVIA_PARTITA, SOSPENDI_PARTITA, RIPRENDI_PARTITA, TERMINA_PARTITA, ANNULLA_PARTITA, CORREGGI_PUNTEGGIO, CAMBIA_STATO]
+          example: CAMBIA_STATO
+      additionalProperties: true
+      example:
+        tipo: CAMBIA_STATO
+        stato: MANUTENZIONE
+        motivo: Cambio di stato richiesto dall'amministratore del locale.
+
+    CommandAcceptedResponse:
+      type: object
+      description: Aggiunto rispetto al diagramma.
+      properties:
+        commandId:
+          type: string
+          description: Identificativo del comando, riportato dall'edge nell'esito.
+          example: 3f2a9c1e-7b44-4d0e-9a51-2c8f0d6b1e77
+
+    SynchronizationRequest:
+      type: object
+      required: [configurationVersion]
+      properties:
+        configurationVersion:
+          type: string
+          description: Versione della configurazione replicata usata dall'edge.
+          example: v14
+        matches:
+          type: array
+          description: Partite giocate in modalità offline, in ordine cronologico.
+          items:
+            $ref: '#/components/schemas/Partita'
+        events:
+          type: array
+          description: Eventi di gioco accodati, in ordine di numero di sequenza.
+          items:
+            $ref: '#/components/schemas/EventoPartita'
+
+    SynchronizationResponse:
+      type: object
+      properties:
+        success:
+          type: boolean
+          example: true
+        synchronizedCount:
+          type: integer
+          format: int32
+          description: Elementi registrati sul server.
+          example: 48
+        duplicateCount:
+          type: integer
+          format: int32
+          description: Elementi già presenti sul server e scartati.
+          example: 2
+        rejectedCount:
+          type: integer
+          format: int32
+          description: Elementi rifiutati, conservati dall'edge e segnalati all'amministratore di locale.
+          example: 0
+        message:
+          type: string
+          example: Sincronizzazione completata.
+
+    Partita:
+      type: object
+      description: |
+        Partita giocata offline sull'edge (classe di model del Match Service). `regolamentoVersione`
+        e `partecipanti` sono aggiunti rispetto al diagramma.
+      properties:
+        idPartita:
+          type: integer
+          format: int64
+          description: Identificativo locale assegnato dall'edge; gli eventi della partita lo riportano in `matchId`.
+          example: 9001
+        gameId:
+          type: integer
+          format: int64
+          example: 101
+        incontroId:
+          type: integer
+          format: int64
+          nullable: true
+          description: Incontro di torneo programmato, se la partita appartiene a un torneo.
+          example: 7001
+        modalita:
+          $ref: '#/components/schemas/MatchMode'
+        dataOra:
+          type: string
+          format: date-time
+          example: '2026-10-09T18:30:00Z'
+        durata:
+          type: integer
+          format: int32
+          description: Durata della partita in secondi.
+          example: 600
+        risultato:
+          type: string
+          description: Calcolato dall'edge; il server lo ricalcola dagli eventi.
+          example: '10-7'
+        stato:
+          $ref: '#/components/schemas/MatchState'
+        regolamentoVersione:
+          type: integer
+          format: int32
+          description: Versione del regolamento usata dall'edge (UC-38).
+          example: 2
+        partecipanti:
+          type: array
+          description: Contendenti nell'ordine delle postazioni.
+          items:
+            $ref: '#/components/schemas/Partecipante'
+
+    Partecipante:
+      type: object
+      description: Aggiunto rispetto al diagramma. Contendente di una partita offline, con la composizione congelata.
+      properties:
+        participantId:
+          type: integer
+          format: int64
+          nullable: true
+          description: Giocatore o squadra; assente per un ospite.
+          example: 42
+        playerIds:
+          type: array
+          items:
+            type: integer
+            format: int64
+          example: [42]
+
+    EventoPartita:
+      type: object
+      description: Evento di gioco registrato dall'edge (classe di model del Match Service).
+      properties:
+        idEvento:
+          type: integer
+          format: int64
+          example: 50123
+        matchId:
+          type: integer
+          format: int64
+          description: Partita sul server, oppure `idPartita` locale di una partita offline della stessa richiesta.
+          example: 9001
+        edgeId:
+          type: integer
+          format: int64
+          example: 5
+        timestamp:
+          type: string
+          format: date-time
+          example: '2026-10-09T18:32:15Z'
+        sequenceNumber:
+          type: integer
+          format: int32
+          description: Numero di sequenza assegnato dall'edge; insieme a `edgeId` e `matchId` funge da chiave di idempotenza.
+          example: 17
+        tipo:
+          type: string
+          example: GOAL
+        valore:
+          type: string
+          description: Postazione (`1`, `2`, ...) del contendente a cui si riferisce l'evento.
+          example: '1'
+
+    MatchState:
+      type: string
+      enum: [CREATA, IN_CORSO, SOSPESA, TERMINATA, ANNULLATA]
+
+    MatchMode:
+      type: string
+      enum: [INDIVIDUALE, SQUADRE]
+
+    ErrorResponse:
+      type: object
+      description: Formato comune delle risposte di errore (non presente nel diagramma delle classi).
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        status:
+          type: integer
+          format: int32
+          example: 404
+        error:
+          type: string
+          example: Not Found
+        message:
+          type: string
+          example: Risorsa non trovata.
+        path:
+          type: string
+          example: /api/edges/5/status

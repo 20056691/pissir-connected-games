@@ -1,0 +1,1113 @@
+openapi: 3.0.3
+info:
+  title: PISSIR - Game Service API
+  version: 1.0.0
+  description: |
+    API REST del microservizio **Game Service**: installazione e gestione dei giochi nei locali,
+    catalogo delle tipologie di gioco (sensori, attuatori, regolamento) e gestione dei locali.
+
+    Gli endpoint corrispondono ai metodi dei controller `GameController`,
+    `GameTypeController` e `LocaleController` del diagramma delle classi di implementazione.
+
+    ## Allineamento con l'implementazione
+    - Campi aggiunti rispetto al diagramma: `adminId`, `stato` e `area` del locale;
+      `versioneRegolamento`, `sensors` e `actuators` della tipologia; `obbligatorio` del
+      sensore; `configuration` e `content` del gioco.
+    - Endpoint aggiunti: `GET /game-types/{id}/regulations/{versione}`, usato dai tornei, e
+      `GET /locales`, l'elenco dei locali visibili, usato dall'interfaccia web.
+    - Oltre ai JWT degli utenti sono accettati i token di servizio degli altri microservizi
+      (ruolo `SERVIZIO`): vedono anche i locali privati e, dall'Edge Service, possono impostare
+      lo stato `OCCUPATO`.
+    - Verso gli edge: l'Edge Service legge giochi, tipologie e contenuti da queste API e li
+      pubblica via MQTT; il Game Service invia all'Edge Service solo il comando `CAMBIA_STATO`.
+    - Non ancora implementati: verifica dei sensori all'installazione (la fa l'edge),
+      controllo degli incontri di torneo programmati alla dismissione, annullamento delle
+      prenotazioni al cambio di stato.
+servers:
+  - url: http://localhost:8082/api
+    description: Ambiente locale di sviluppo
+tags:
+  - name: GameController
+    description: Giochi installati nei locali.
+  - name: GameTypeController
+    description: Catalogo delle tipologie di gioco.
+  - name: LocaleController
+    description: Locali registrati sulla piattaforma.
+security:
+  - bearerAuth: []
+
+paths:
+  /games:
+    post:
+      tags: [GameController]
+      operationId: installGame
+      summary: Installa un gioco in un locale
+      description: |
+        Registra nel locale un esemplare fisico di una tipologia di gioco pubblicata (con un
+        regolamento e almeno un sensore obbligatorio), associandolo al dispositivo edge che lo
+        coordinerà. Il gioco nasce `DISPONIBILE`. L'Edge Service pubblica la nuova
+        configurazione all'edge (messaggio MQTT retained), che la riceve anche se torna in linea
+        più tardi; è poi l'edge, se un sensore obbligatorio manca o non risponde alla verifica, a
+        portare il gioco in `MANUTENZIONE`.
+
+        Ruolo richiesto: amministratore di locale (`LOCALE`) sul locale indicato.
+
+        Casi d'uso: UC-11 InstallazioneGioco.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InstallGameRequest'
+      responses:
+        '201':
+          description: Gioco installato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GameResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Tipologia di gioco, locale o dispositivo edge inesistente.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Codice già utilizzato nel locale, oppure tipologia non pubblicata o locale non attivo.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    get:
+      tags: [GameController]
+      operationId: getAvailableGames
+      summary: Elenca i giochi disponibili
+      description: |
+        Restituisce i giochi presenti nei locali visibili all'utente, con stato e disponibilità.
+        I locali privati non compaiono agli utenti non autorizzati. L'elenco dei locali pubblici
+        è consultabile anche senza autenticazione.
+
+        Casi d'uso: UC-16 ConsultazioneGiochiDisponibili.
+      security:
+        - {}
+        - bearerAuth: []
+      parameters:
+        - name: localeId
+          in: query
+          required: false
+          description: Filtra per locale.
+          schema:
+            type: integer
+            format: int64
+        - name: gameTypeId
+          in: query
+          required: false
+          description: Filtra per tipologia di gioco.
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Elenco dei giochi (vuoto se nessun gioco soddisfa i criteri).
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/GameResponse'
+
+  /games/{id}:
+    parameters:
+      - $ref: '#/components/parameters/GameId'
+    get:
+      tags: [GameController]
+      operationId: getGame
+      summary: Restituisce un gioco installato
+      description: |
+        Restituisce la scheda di un gioco installato con il suo stato corrente.
+
+        Casi d'uso: UC-16 ConsultazioneGiochiDisponibili.
+      security:
+        - {}
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Dati del gioco.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GameResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [GameController]
+      operationId: updateGame
+      summary: Aggiorna un gioco installato
+      description: |
+        Aggiorna i dati di un gioco installato; l'Edge Service propaga la modifica all'edge con
+        la configurazione successiva. Se l'edge è offline la riceve al ritorno in linea.
+        Per spostare il gioco in un altro locale bisogna essere amministratori anche del locale
+        di destinazione.
+
+        Ruolo richiesto: amministratore di locale (`LOCALE`) sul locale del gioco.
+
+        Casi d'uso: UC-12 ModificaDismissioneGioco.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateGameRequest'
+      responses:
+        '200':
+          description: Gioco aggiornato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GameResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Sul gioco è presente una partita non conclusa.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      tags: [GameController]
+      operationId: uninstallGame
+      summary: Dismette un gioco installato
+      description: |
+        Dismette il gioco: non è più utilizzabile, ma partite e statistiche passate restano
+        consultabili e il gioco resta leggibile con `GET /games/{id}` nello stato `DISMESSO`.
+        Se è in corso una partita, la dismissione viene differita alla sua fine.
+
+        Il controllo sugli incontri di torneo programmati (risposta `409`) non è ancora
+        implementato.
+
+        Ruolo richiesto: amministratore di locale (`LOCALE`) sul locale del gioco.
+
+        Casi d'uso: UC-12 ModificaDismissioneGioco.
+      responses:
+        '202':
+          description: Partita in corso; dismissione differita alla fine della partita.
+        '204':
+          description: Gioco dismesso.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Sul gioco sono programmati incontri di torneo.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /games/{id}/state:
+    parameters:
+      - $ref: '#/components/parameters/GameId'
+    patch:
+      tags: [GameController]
+      operationId: changeGameState
+      summary: Cambia lo stato di un gioco
+      description: |
+        Rende un gioco disponibile, in manutenzione o fuori servizio, comunica il nuovo stato
+        all'edge (comando `CAMBIA_STATO` tramite l'Edge Service) e aggiorna la disponibilità
+        mostrata ai giocatori. Se è in corso una partita la transizione viene differita alla
+        fine della partita (`202`). L'annullamento delle prenotazioni non è ancora implementato.
+
+        Lo stato `OCCUPATO` non è richiedibile dall'amministratore: lo imposta l'Edge Service,
+        con un token di servizio (ruolo `SERVIZIO`), quando l'edge segnala l'inizio e la fine di
+        una partita. In quel caso il nuovo stato non viene rimandato all'edge.
+
+        Ruolo richiesto: amministratore di locale (`LOCALE`) sul locale del gioco, oppure token
+        di servizio dell'Edge Service.
+
+        Casi d'uso: UC-14 CambioStatoGioco, UC-19 AvvioPartita e UC-22 TerminePartita (stato
+        `OCCUPATO`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangeGameStateRequest'
+      responses:
+        '200':
+          description: Stato del gioco aggiornato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GameResponse'
+        '202':
+          description: Partita in corso; transizione differita alla fine della partita.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GameResponse'
+        '400':
+          description: Stato richiesto non valido o transizione non ammessa.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /games/{id}/contents:
+    parameters:
+      - $ref: '#/components/parameters/GameId'
+    post:
+      tags: [GameController]
+      operationId: publishLocalContent
+      summary: Pubblica un contenuto sul display del gioco
+      description: |
+        Carica un contenuto promozionale da mostrare sul display del gioco nelle fasi di attesa:
+        un testo, oppure l'URL di un file `.png`, `.jpg`, `.jpeg`, `.gif`, `.mp4` o `.webm`, fino
+        a 2048 caratteri. Il gioco deve avere un attuatore di tipo `DISPLAY`. L'Edge Service
+        propaga il contenuto ai dispositivi edge (messaggio MQTT retained) e l'edge lo mostra
+        quando non è in corso una partita (durante la partita ha priorità il tabellone).
+
+        Ruolo richiesto: amministratore di locale (`LOCALE`) sul locale del gioco.
+
+        Casi d'uso: UC-15 ContenutiDisplayLocale.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PublishContentRequest'
+      responses:
+        '202':
+          description: Contenuto accettato e in propagazione ai dispositivi edge.
+        '400':
+          description: Formato del contenuto non supportato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Il gioco non è dotato di display.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Contenuto oltre la dimensione massima consentita.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /game-types:
+    post:
+      tags: [GameTypeController]
+      operationId: createGameType
+      summary: Crea una tipologia di gioco
+      description: |
+        Definisce nel catalogo una nuova tipologia di gioco. La tipologia diventa installabile
+        nei locali solo dopo la definizione dei sensori obbligatori e di almeno un regolamento.
+
+        Ruolo richiesto: amministratore di gioco (`GIOCO`).
+
+        Casi d'uso: UC-08 DefinizioneTipologiaGioco.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateGameTypeRequest'
+      responses:
+        '201':
+          description: Tipologia di gioco creata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GameTypeResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    get:
+      tags: [GameTypeController]
+      operationId: getGameTypes
+      summary: Elenca le tipologie di gioco
+      description: |
+        Restituisce il catalogo delle tipologie di gioco.
+
+        Casi d'uso: UC-08 DefinizioneTipologiaGioco, UC-16 ConsultazioneGiochiDisponibili.
+      security:
+        - {}
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Elenco delle tipologie di gioco.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/GameTypeResponse'
+
+  /game-types/{id}:
+    parameters:
+      - $ref: '#/components/parameters/GameTypeId'
+    get:
+      tags: [GameTypeController]
+      operationId: getGameType
+      summary: Restituisce una tipologia di gioco
+      description: |
+        Restituisce i dati di una tipologia di gioco.
+
+        Casi d'uso: UC-08 DefinizioneTipologiaGioco.
+      security:
+        - {}
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Dati della tipologia di gioco.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GameTypeResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [GameTypeController]
+      operationId: updateGameType
+      summary: Aggiorna una tipologia di gioco
+      description: |
+        Aggiorna nome, descrizione e numero di contendenti ammessi di una tipologia.
+
+        Ruolo richiesto: amministratore di gioco (`GIOCO`).
+
+        Casi d'uso: UC-08 DefinizioneTipologiaGioco.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateGameTypeRequest'
+      responses:
+        '200':
+          description: Tipologia di gioco aggiornata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GameTypeResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /game-types/components:
+    put:
+      tags: [GameTypeController]
+      operationId: configureComponents
+      summary: Configura sensori e attuatori di una tipologia
+      description: |
+        Stabilisce quali sensori e attuatori (inclusi i display) prevede la tipologia indicata
+        in `gameTypeId`. I sensori dichiarati emulabili possono essere sostituiti da un emulatore
+        in fase di installazione.
+
+        Ammesso su tipologie non ancora pubblicate o su una nuova versione in preparazione.
+
+        Ruolo richiesto: amministratore di gioco (`GIOCO`).
+
+        Casi d'uso: UC-09 DefinizioneSensoriAttuatori.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfigureComponentsRequest'
+      responses:
+        '204':
+          description: Specifiche di sensori e attuatori salvate.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Tipologia di gioco inesistente.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Rimozione di una specifica usata da installazioni attive.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /game-types/regulation:
+    put:
+      tags: [GameTypeController]
+      operationId: configureRegulation
+      summary: Definisce il regolamento di una tipologia
+      description: |
+        Definisce, come configurazione, le regole che traducono gli eventi dei sensori in
+        punteggio e le condizioni di fine partita per la tipologia indicata in `gameTypeId`.
+
+        Il regolamento è un oggetto JSON con:
+        - `punteggioIniziale` (numero, obbligatorio);
+        - `fine`: condizioni di fine partita (oggetto non vuoto, obbligatorio);
+        - `regole`: elenco di regole `{evento, delta, destinatario, condizione}`, dove `evento` è
+          un tipo di evento dichiarato dai sensori della tipologia, `destinatario` vale `STESSO`
+          (predefinito) o `AVVERSARIO` e `condizione` è facoltativa; due regole con lo stesso
+          evento e la stessa condizione sono contraddittorie;
+        - `spareggio` (facoltativo): `PRIMO_A_SEGNARE` o `ULTIMO_A_SEGNARE`, applicato dal Match
+          Service in caso di parità.
+
+        Ogni pubblicazione crea una nuova versione (`versioneRegolamento`): le versioni
+        pubblicate sono immutabili e le partite in corso continuano con quella congelata
+        all'avvio. L'Edge Service propaga la nuova versione ai dispositivi edge.
+
+        Ruolo richiesto: amministratore di gioco (`GIOCO`).
+
+        Casi d'uso: UC-10 DefinizioneRegolamento.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfigureRegulationRequest'
+      responses:
+        '200':
+          description: Regolamento pubblicato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GameTypeResponse'
+        '400':
+          description: Regole contraddittorie, tipo di evento sconosciuto o nessuna condizione di fine.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Tipologia di gioco inesistente.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /game-types/{id}/regulations/{versione}:
+    parameters:
+      - $ref: '#/components/parameters/GameTypeId'
+      - name: versione
+        in: path
+        required: true
+        description: Versione pubblicata del regolamento.
+        schema:
+          type: integer
+          format: int32
+          minimum: 1
+    get:
+      tags: [GameTypeController]
+      operationId: getRegulation
+      summary: Restituisce una versione del regolamento
+      description: |
+        Endpoint aggiunto rispetto al diagramma. Restituisce la tipologia con il regolamento
+        della versione indicata, anche se non è più quella corrente: serve ai tornei, che
+        congelano una versione alla creazione, e alle partite di torneo che la usano.
+
+        Casi d'uso: UC-26 CreazioneTorneo, UC-29 PartitaDiTorneo.
+      security:
+        - {}
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Tipologia con `regolamento` e `versioneRegolamento` della versione richiesta.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GameTypeResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          description: Tipologia di gioco o versione del regolamento inesistente.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /locales:
+    post:
+      tags: [LocaleController]
+      operationId: createLocale
+      summary: Registra un locale
+      description: |
+        Registra un locale sulla piattaforma con nome, indirizzo, tipo (pubblico o privato), il
+        suo amministratore di locale (`adminId`) e, facoltativa, l'area (città o regione) usata
+        dalle statistiche. Il locale nasce `ATTIVO`. I locali privati sono visibili solo
+        all'amministratore di piattaforma, al loro amministratore e agli altri microservizi (non
+        esiste ancora un modello degli inviti).
+
+        Ruolo richiesto: amministratore di piattaforma (`PIATTAFORMA`).
+
+        Casi d'uso: UC-06 GestioneLocale.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateLocaleRequest'
+      responses:
+        '201':
+          description: Locale registrato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LocaleResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    get:
+      tags: [LocaleController]
+      operationId: getLocales
+      summary: Elenca i locali
+      description: |
+        Endpoint aggiunto rispetto al diagramma. L'amministratore di piattaforma e gli altri
+        microservizi vedono tutti i locali, anche dismessi; l'amministratore di locale vede anche i
+        propri locali privati; gli altri, anche senza autenticazione, i locali pubblici attivi.
+
+        Casi d'uso: UC-06 GestioneLocale, UC-16 ConsultazioneGiochiDisponibili.
+      security:
+        - {}
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Elenco dei locali visibili.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/LocaleResponse'
+
+  /locales/{id}:
+    parameters:
+      - $ref: '#/components/parameters/LocaleId'
+    get:
+      tags: [LocaleController]
+      operationId: getLocale
+      summary: Restituisce un locale
+      description: |
+        Restituisce i dati di un locale. Un locale privato risulta inesistente (`404`)
+        per gli utenti non autorizzati.
+
+        Casi d'uso: UC-06 GestioneLocale, UC-16 ConsultazioneGiochiDisponibili.
+      security:
+        - {}
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Dati del locale.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LocaleResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [LocaleController]
+      operationId: updateLocale
+      summary: Aggiorna un locale
+      description: |
+        Aggiorna nome, indirizzo, tipo, amministratore e area di un locale; i campi assenti
+        restano invariati e un'area vuota la rimuove. Con `stato = DISMESSO` il locale viene
+        dismesso: i suoi giochi non sono più utilizzabili, ma lo storico resta consultabile.
+
+        Ruolo richiesto: amministratore di piattaforma (`PIATTAFORMA`).
+
+        Casi d'uso: UC-06 GestioneLocale.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateLocaleRequest'
+      responses:
+        '200':
+          description: Locale aggiornato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LocaleResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Token JWT della piattaforma rilasciato dallo User Service, con login locale o federato
+        (OpenID Connect), oppure token di servizio di un altro microservizio (issuer
+        `connectedgames-service`, ruolo `SERVIZIO`), firmati con la stessa chiave condivisa.
+
+  parameters:
+    GameId:
+      name: id
+      in: path
+      required: true
+      description: Identificativo del gioco installato.
+      schema:
+        type: integer
+        format: int64
+    GameTypeId:
+      name: id
+      in: path
+      required: true
+      description: Identificativo della tipologia di gioco.
+      schema:
+        type: integer
+        format: int64
+    LocaleId:
+      name: id
+      in: path
+      required: true
+      description: Identificativo del locale.
+      schema:
+        type: integer
+        format: int64
+
+  responses:
+    BadRequest:
+      description: Richiesta non valida (dati mancanti o non conformi).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: Token assente, non valido o scaduto.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: L'utente autenticato non ha i permessi necessari.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Risorsa non trovata.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    InstallGameRequest:
+      type: object
+      required: [gameTypeId, localeId, edgeId, code, label]
+      properties:
+        gameTypeId:
+          type: integer
+          format: int64
+          example: 3
+        localeId:
+          type: integer
+          format: int64
+          example: 12
+        edgeId:
+          type: integer
+          format: int64
+          example: 5
+        code:
+          type: string
+          description: Codice univoco del gioco all'interno del locale.
+          example: BIL-01
+        label:
+          type: string
+          description: Etichetta univoca del gioco all'interno del locale.
+          example: Biliardino sala principale
+
+    UpdateGameRequest:
+      type: object
+      properties:
+        localeId:
+          type: integer
+          format: int64
+          example: 12
+        label:
+          type: string
+          example: Biliardino sala principale
+        configuration:
+          type: string
+          description: Configurazione del gioco (es. regolamento predefinito, parametri operativi).
+          example: '{"regolamentoPredefinito": "v2"}'
+
+    GameResponse:
+      type: object
+      properties:
+        gameId:
+          type: integer
+          format: int64
+          example: 101
+        gameTypeId:
+          type: integer
+          format: int64
+          example: 3
+        localeId:
+          type: integer
+          format: int64
+          example: 12
+        edgeId:
+          type: integer
+          format: int64
+          example: 5
+        nome:
+          type: string
+          example: Biliardino
+        codice:
+          type: string
+          example: BIL-01
+        label:
+          type: string
+          example: Biliardino sala principale
+        stato:
+          type: string
+          description: |
+            Stato del gioco. Valori previsti: `DISPONIBILE`, `OCCUPATO`, `MANUTENZIONE`,
+            `FUORI_SERVIZIO`, `DISMESSO`.
+          example: DISPONIBILE
+        configuration:
+          type: string
+          description: Aggiunto rispetto al diagramma. Configurazione del gioco (oggetto JSON in forma di stringa).
+          example: '{"regolamentoPredefinito": "v2"}'
+        content:
+          type: string
+          description: Aggiunto rispetto al diagramma. Contenuto del display pubblicato con `POST /games/{id}/contents`.
+          example: https://cdn.example.com/promo/happy-hour.png
+
+    CreateGameTypeRequest:
+      type: object
+      required: [nome, numeroContendenti]
+      properties:
+        nome:
+          type: string
+          example: Biliardino
+        descrizione:
+          type: string
+          example: Calcio balilla a quattro aste per lato.
+        numeroContendenti:
+          type: integer
+          format: int32
+          minimum: 1
+          example: 2
+        regolamento:
+          type: string
+          description: |
+            Regolamento iniziale, espresso come configurazione (non come codice); se presente
+            diventa la versione 1. Il formato è quello di `PUT /game-types/regulation`.
+          example: '{"punteggioIniziale": 0, "fine": {"punteggio": 10}}'
+
+    UpdateGameTypeRequest:
+      type: object
+      properties:
+        nome:
+          type: string
+          example: Biliardino
+        descrizione:
+          type: string
+          example: Calcio balilla a quattro aste per lato.
+        numeroContendenti:
+          type: integer
+          format: int32
+          minimum: 1
+          example: 2
+
+    ConfigureComponentsRequest:
+      type: object
+      required: [gameTypeId]
+      properties:
+        gameTypeId:
+          type: integer
+          format: int64
+          example: 3
+        sensors:
+          type: array
+          items:
+            $ref: '#/components/schemas/Sensore'
+        actuators:
+          type: array
+          items:
+            $ref: '#/components/schemas/Attuatore'
+
+    ConfigureRegulationRequest:
+      type: object
+      required: [gameTypeId, regolamento]
+      properties:
+        gameTypeId:
+          type: integer
+          format: int64
+          example: 3
+        regolamento:
+          type: string
+          description: |
+            Regolamento espresso come configurazione: punteggio iniziale, regole evento-effetto
+            (delta, destinatario, condizione) e condizioni di fine partita.
+          example: '{"punteggioIniziale": 0, "regole": [{"evento": "GOAL", "delta": 1, "destinatario": "AVVERSARIO"}], "fine": {"punteggio": 10}}'
+
+    ChangeGameStateRequest:
+      type: object
+      required: [stato]
+      properties:
+        stato:
+          type: string
+          description: |
+            Nuovo stato richiesto (`DISPONIBILE`, `MANUTENZIONE`, `FUORI_SERVIZIO`); `OCCUPATO`
+            è ammesso solo con il token di servizio dell'Edge Service.
+          example: MANUTENZIONE
+
+    PublishContentRequest:
+      type: object
+      required: [content]
+      properties:
+        content:
+          type: string
+          description: Contenuto promozionale da mostrare sul display (testo o riferimento al file multimediale).
+          example: https://cdn.example.com/promo/happy-hour.png
+
+    GameTypeResponse:
+      type: object
+      properties:
+        gameTypeId:
+          type: integer
+          format: int64
+          example: 3
+        nome:
+          type: string
+          example: Biliardino
+        descrizione:
+          type: string
+          example: Calcio balilla a quattro aste per lato.
+        numeroContendenti:
+          type: integer
+          format: int32
+          example: 2
+        regolamento:
+          type: string
+          description: Regolamento corrente (oppure quello della versione richiesta, con `GET /game-types/{id}/regulations/{versione}`).
+          example: '{"punteggioIniziale": 0, "fine": {"punteggio": 10}}'
+        versioneRegolamento:
+          type: integer
+          format: int32
+          description: |
+            Aggiunto rispetto al diagramma. Versione del regolamento; assente se la tipologia non
+            ha ancora un regolamento.
+          example: 2
+        sensors:
+          type: array
+          description: Aggiunto rispetto al diagramma. Sensori previsti dalla tipologia.
+          items:
+            $ref: '#/components/schemas/Sensore'
+        actuators:
+          type: array
+          description: Aggiunto rispetto al diagramma. Attuatori e display previsti dalla tipologia.
+          items:
+            $ref: '#/components/schemas/Attuatore'
+
+    CreateLocaleRequest:
+      type: object
+      required: [nome, indirizzo, tipo, adminId]
+      properties:
+        nome:
+          type: string
+          example: Bar Centrale
+        indirizzo:
+          type: string
+          example: Via Roma 1, Alessandria
+        tipo:
+          $ref: '#/components/schemas/LocaleType'
+        adminId:
+          type: integer
+          format: int64
+          description: Aggiunto rispetto al diagramma. Utente amministratore del locale (ruolo `LOCALE`).
+          example: 8
+        area:
+          type: string
+          maxLength: 100
+          description: Aggiunto rispetto al diagramma. Città o regione, facoltativa; filtra statistiche globali e leaderboard.
+          example: Piemonte
+
+    UpdateLocaleRequest:
+      type: object
+      properties:
+        nome:
+          type: string
+          example: Bar Centrale
+        indirizzo:
+          type: string
+          example: Via Roma 1, Alessandria
+        tipo:
+          $ref: '#/components/schemas/LocaleType'
+        stato:
+          type: string
+          description: Aggiunto rispetto al diagramma. `ATTIVO` oppure `DISMESSO`.
+          example: ATTIVO
+        adminId:
+          type: integer
+          format: int64
+          description: Aggiunto rispetto al diagramma.
+          example: 8
+        area:
+          type: string
+          maxLength: 100
+          description: Aggiunto rispetto al diagramma. Una stringa vuota rimuove l'area.
+          example: Piemonte
+
+    LocaleResponse:
+      type: object
+      properties:
+        localeId:
+          type: integer
+          format: int64
+          example: 12
+        nome:
+          type: string
+          example: Bar Centrale
+        indirizzo:
+          type: string
+          example: Via Roma 1, Alessandria
+        tipo:
+          $ref: '#/components/schemas/LocaleType'
+        stato:
+          type: string
+          description: Aggiunto rispetto al diagramma. `ATTIVO` oppure `DISMESSO`.
+          example: ATTIVO
+        adminId:
+          type: integer
+          format: int64
+          description: Aggiunto rispetto al diagramma.
+          example: 8
+        area:
+          type: string
+          description: Aggiunto rispetto al diagramma; assente se non impostata.
+          example: Piemonte
+
+    Sensore:
+      type: object
+      description: Specifica di un sensore previsto dalla tipologia di gioco.
+      properties:
+        idSensore:
+          type: integer
+          format: int64
+          example: 1
+        tipo:
+          type: string
+          example: GOAL
+        stato:
+          type: string
+          example: OPERATIVO
+        descrizione:
+          type: string
+          example: Sensore di passaggio della pallina nella porta A.
+        emulato:
+          type: boolean
+          description: Indica se il sensore può essere sostituito da un emulatore.
+          example: false
+        obbligatorio:
+          type: boolean
+          description: |
+            Aggiunto rispetto al diagramma. Sensore indispensabile per giocare: una tipologia è
+            installabile solo con almeno un sensore obbligatorio, e se manca l'edge porta il gioco
+            in `MANUTENZIONE`.
+          example: true
+
+    Attuatore:
+      type: object
+      description: Specifica di un attuatore o display previsto dalla tipologia di gioco.
+      properties:
+        idAttuatore:
+          type: integer
+          format: int64
+          example: 1
+        tipo:
+          type: string
+          example: DISPLAY
+        stato:
+          type: string
+          example: OPERATIVO
+        descrizione:
+          type: string
+          example: Tabellone del punteggio.
+        emulato:
+          type: boolean
+          example: false
+
+    LocaleType:
+      type: string
+      enum: [PUBBLICO, PRIVATO]
+
+    ErrorResponse:
+      type: object
+      description: Formato comune delle risposte di errore (non presente nel diagramma delle classi).
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        status:
+          type: integer
+          format: int32
+          example: 404
+        error:
+          type: string
+          example: Not Found
+        message:
+          type: string
+          example: Risorsa non trovata.
+        path:
+          type: string
+          example: /api/games/101

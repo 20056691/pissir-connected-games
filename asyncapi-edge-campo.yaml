@@ -1,0 +1,1253 @@
+asyncapi: 3.0.0
+id: urn:it:uniupo:pissir:connectedgames:edge-campo
+info:
+  title: PISSIR - Topic MQTT tra dispositivo edge e dispositivi di campo
+  version: 1.0.0
+  description: |
+    Topic MQTT scambiati sul **broker locale** in esecuzione sul dispositivo edge, a cui si
+    collegano i dispositivi di campo del locale: sensori di gioco, attuatori e display,
+    interfaccia locale del gioco.
+
+    Il broker locale rende il locale indipendente dalla connessione al server centrale: sensori,
+    display e interfaccia continuano a funzionare anche quando l'edge è in modalità autonoma
+    (UC-18, UC-38). L'edge è l'unico ponte verso il broker centrale e vi ripubblica i dati già
+    elaborati (vedi `asyncapi-server-edge.yaml`); non usa un bridge MQTT diretto.
+
+    ## Punto di vista
+    Le operazioni sono descritte dal punto di vista dell'**applicazione del dispositivo edge**
+    (`SynchronizationManager` e componenti MQTT): `receive` sono i messaggi pubblicati dai
+    dispositivi di campo, `send` quelli pubblicati dall'edge. I dispositivi di campo eseguono
+    le operazioni speculari.
+
+    ## Albero dei topic
+    ```
+    connectedgames/giochi/{gameId}/
+    ├── sensori/{sensorId}/
+    │   ├── eventi              sensore → edge
+    │   ├── stato               sensore → edge   (retained, LWT)
+    │   └── comandi             edge → sensore
+    ├── attuatori/{actuatorId}/
+    │   ├── vista               edge → display   (retained)
+    │   ├── comandi             edge → attuatore
+    │   └── stato               attuatore → edge (retained, LWT)
+    └── interfaccia/
+        ├── input               interfaccia → edge
+        ├── vista               edge → interfaccia (retained)
+        └── stato               interfaccia → edge (retained, LWT)
+    ```
+
+    ## Elaborazione di un evento di gioco (UC-20)
+    1. Il sensore pubblica la rilevazione su `sensori/{sensorId}/eventi`.
+    2. L'edge scarta i duplicati (stesso `contatore`) e gli eventi sotto la soglia di
+       antirimbalzo (`sogliaAntirimbalzoMs`).
+    3. Assegna `sequenceNumber` e istante di rilevazione.
+    4. Applica il regolamento congelato della partita, aggiornando punteggio e turno.
+    5. Aggiorna il display (`attuatori/{actuatorId}/vista`) ed eventualmente attiva gli effetti
+       (`attuatori/{actuatorId}/comandi`).
+    6. Accoda l'evento e lo pubblica sul broker centrale
+       (`connectedgames/locali/{localeId}/giochi/{gameId}/partite/{matchId}/eventi`).
+
+    Se l'evento soddisfa una condizione di fine, l'edge blocca l'acquisizione e mostra l'esito
+    (UC-22).
+
+    ## Convenzioni
+    - **Payload**: JSON UTF-8; istanti ISO-8601 UTC. Gli identificativi `gameId`, `sensorId` e
+      `actuatorId` sono quelli assegnati in installazione (UC-11) e replicati nella
+      configurazione dell'edge.
+    - **QoS 1** per tutti i topic; i duplicati sono filtrati dall'edge tramite `contatore`.
+    - **Presenza**: ogni dispositivo di campo registra nel CONNECT un Last Will `OFFLINE`
+      (retained) sul proprio topic `stato`.
+    - **Viste retained**: un display o un'interfaccia che si riavvia riceve subito l'ultima vista.
+    - **Emulatori** (UC-09): un sensore dichiarato emulabile può essere sostituito da un
+      emulatore che pubblica sugli stessi topic con `emulato: true`. Esempio di test:
+      `mosquitto_pub -p 1884 -q 1 -t connectedgames/giochi/101/sensori/1/eventi -m '{"sensorId":1,"gameId":101,"tipo":"GOAL","valore":"PORTA_A","rilevatoIl":"2026-10-09T18:32:15Z","contatore":1,"emulato":true}'`
+
+    ## Controllo degli accessi (ACL del broker locale)
+    - Un **sensore** pubblica solo su `.../sensori/{sensorId}/eventi` e `.../stato` e sottoscrive
+      solo `.../sensori/{sensorId}/comandi`.
+    - Un **attuatore** sottoscrive `.../attuatori/{actuatorId}/vista` e `.../comandi` e pubblica
+      su `.../attuatori/{actuatorId}/stato`.
+    - L'**interfaccia** pubblica su `interfaccia/input` e `interfaccia/stato` e sottoscrive
+      `interfaccia/vista` del proprio gioco.
+    - L'**applicazione edge** accede a `connectedgames/giochi/#`.
+
+    ## Allineamento con l'implementazione
+    - Il software del dispositivo edge e dei dispositivi di campo non fa parte dei microservizi:
+      è nel modulo `edge-device`. `EdgeDeviceApplication` è l'applicazione edge, `FieldEmulator`
+      emula da console i sensori (`emulato: true`) e il display. In sviluppo il broker locale è il
+      servizio `mosquitto-edge` del `docker-compose.yml`.
+    - **Implementati**: `sensori/{sensorId}/eventi` e `stato` (ricevuti), `attuatori/{actuatorId}/vista`
+      (viste `TABELLONE`, `ESITO`, `ATTESA` senza contenuti, `AVVISO`) e `interfaccia/vista` (solo fase,
+      numero di contendenti e, in aggiunta allo schema, `label`, `matchId` e `sensori` del gioco, che
+      l'emulatore usa per sapere cosa emulare).
+    - **Non ancora implementati**: `sensori/{sensorId}/comandi`, `attuatori/{actuatorId}/comandi` e
+      `stato`, `interfaccia/input` e `stato`, turno, cronometro con tempo residuo, segnalazione di
+      guasto alla perdita di un sensore obbligatorio.
+    - Sul broker locale le postazioni hanno le etichette del gioco (es. `A`, `B`) e i sensori
+      pubblicano letture grezze (es. `valore: PORTA_A`). Verso il server centrale l'edge le
+      traduce nella postazione numerica del contendente (`1`, `2`, ..., nell'ordine dei
+      contendenti della partita), che il Match Service usa come `valore` dell'evento per
+      calcolare il punteggio.
+  contact:
+    name: Progetto PISSIR - Connected Games
+  tags:
+    - name: Sensori
+      description: Rilevazioni e stato dei sensori di gioco.
+    - name: Attuatori
+      description: Display, effetti e attuatori del gioco.
+    - name: Interfaccia
+      description: Interfaccia locale del gioco (avvio, identificazione, selezione dell'incontro).
+
+defaultContentType: application/json
+
+servers:
+  brokerLocale:
+    host: localhost:1884
+    protocol: mqtt
+    protocolVersion: '5'
+    title: Broker MQTT locale dell'edge
+    summary: Broker in esecuzione sul dispositivo edge, raggiungibile nella rete del locale.
+    description: |
+      In sviluppo è in ascolto sulla porta 1884 per non sovrapporsi al broker centrale (1883).
+      Sul dispositivo reale è esposto solo sulla rete del locale.
+    security:
+      - $ref: '#/components/securitySchemes/credenzialiDispositivo'
+      - $ref: '#/components/securitySchemes/credenzialiEdge'
+    bindings:
+      mqtt:
+        clientId: edge-5-app
+        cleanSession: false
+        keepAlive: 30
+        bindingVersion: 0.2.0
+
+channels:
+
+  # ---------------------------------------------------------------------------------------------
+  # Sensori
+  # ---------------------------------------------------------------------------------------------
+
+  sensoreEventi:
+    address: connectedgames/giochi/{gameId}/sensori/{sensorId}/eventi
+    title: Rilevazioni del sensore
+    summary: Fatto fisico rilevato dal sensore (es. passaggio della pallina in porta).
+    description: |
+      Il sensore pubblica anche quando la partita è sospesa o non è in corso: è l'edge a decidere
+      se l'evento va conteggiato, registrato senza conteggio o scartato.
+    parameters:
+      gameId:
+        $ref: '#/components/parameters/gameId'
+      sensorId:
+        $ref: '#/components/parameters/sensorId'
+    messages:
+      letturaSensore:
+        $ref: '#/components/messages/LetturaSensore'
+
+  sensoreStato:
+    address: connectedgames/giochi/{gameId}/sensori/{sensorId}/stato
+    title: Stato del sensore
+    summary: Presenza e diagnostica del sensore (retained, LWT).
+    description: |
+      Pubblicato alla connessione, a ogni variazione della diagnostica e in risposta al comando
+      `VERIFICA_CONNETTIVITA`. Il Last Will `OFFLINE` segnala la perdita del sensore: per un
+      sensore obbligatorio l'edge apre una segnalazione di guasto e porta il gioco in
+      manutenzione.
+    parameters:
+      gameId:
+        $ref: '#/components/parameters/gameId'
+      sensorId:
+        $ref: '#/components/parameters/sensorId'
+    messages:
+      statoDispositivo:
+        $ref: '#/components/messages/StatoDispositivo'
+
+  sensoreComandi:
+    address: connectedgames/giochi/{gameId}/sensori/{sensorId}/comandi
+    title: Comandi al sensore
+    summary: Verifica di connettività richiesta dall'edge.
+    parameters:
+      gameId:
+        $ref: '#/components/parameters/gameId'
+      sensorId:
+        $ref: '#/components/parameters/sensorId'
+    messages:
+      comandoVerifica:
+        $ref: '#/components/messages/ComandoVerificaConnettivita'
+
+  # ---------------------------------------------------------------------------------------------
+  # Attuatori e display
+  # ---------------------------------------------------------------------------------------------
+
+  attuatoreVista:
+    address: connectedgames/giochi/{gameId}/attuatori/{actuatorId}/vista
+    title: Vista del display
+    summary: Contenuto da mostrare sul display del gioco (retained).
+    description: |
+      L'edge compone la vista e la pubblica a ogni variazione; il display mostra sempre l'ultima
+      ricevuta. Durante la partita ha priorità il tabellone; senza partita in corso si mostrano i
+      contenuti di attesa. Il cronometro è calcolato dal display a partire da
+      `cronometro.riferitoA`, così non serve inviare un messaggio al secondo.
+    parameters:
+      gameId:
+        $ref: '#/components/parameters/gameId'
+      actuatorId:
+        $ref: '#/components/parameters/actuatorId'
+    messages:
+      vistaTabellone:
+        $ref: '#/components/messages/VistaTabellone'
+      vistaEsito:
+        $ref: '#/components/messages/VistaEsito'
+      vistaAttesa:
+        $ref: '#/components/messages/VistaAttesa'
+      vistaAvviso:
+        $ref: '#/components/messages/VistaAvviso'
+
+  attuatoreComandi:
+    address: connectedgames/giochi/{gameId}/attuatori/{actuatorId}/comandi
+    title: Comandi all'attuatore
+    summary: Comandi puntuali (effetti sonori o luminosi, azionamenti, verifica).
+    description: |
+      Non retained: un effetto o un azionamento non deve ripetersi alla riconnessione
+      dell'attuatore.
+    parameters:
+      gameId:
+        $ref: '#/components/parameters/gameId'
+      actuatorId:
+        $ref: '#/components/parameters/actuatorId'
+    messages:
+      comandoEffetto:
+        $ref: '#/components/messages/ComandoEffetto'
+      comandoAziona:
+        $ref: '#/components/messages/ComandoAziona'
+      comandoVerifica:
+        $ref: '#/components/messages/ComandoVerificaConnettivita'
+
+  attuatoreStato:
+    address: connectedgames/giochi/{gameId}/attuatori/{actuatorId}/stato
+    title: Stato dell'attuatore
+    summary: Presenza e diagnostica dell'attuatore o del display (retained, LWT).
+    description: |
+      Display non raggiungibile: la partita continua e l'edge segnala l'anomalia (UC-21).
+    parameters:
+      gameId:
+        $ref: '#/components/parameters/gameId'
+      actuatorId:
+        $ref: '#/components/parameters/actuatorId'
+    messages:
+      statoDispositivo:
+        $ref: '#/components/messages/StatoDispositivo'
+
+  # ---------------------------------------------------------------------------------------------
+  # Interfaccia locale
+  # ---------------------------------------------------------------------------------------------
+
+  interfacciaInput:
+    address: connectedgames/giochi/{gameId}/interfaccia/input
+    title: Input dell'interfaccia locale
+    summary: Azioni dei giocatori presso il gioco.
+    description: |
+      Identificazione con PIN o supporto di prossimità, partecipazione come ospite, selezione
+      dell'incontro di torneo, richiesta di avvio della partita. Una nuova identificazione sulla
+      stessa postazione prima dell'avvio sostituisce il giocatore precedente (UC-18).
+    parameters:
+      gameId:
+        $ref: '#/components/parameters/gameId'
+    messages:
+      identificazioneLocale:
+        $ref: '#/components/messages/IdentificazioneLocale'
+      selezioneIncontro:
+        $ref: '#/components/messages/SelezioneIncontro'
+      richiestaAvvioLocale:
+        $ref: '#/components/messages/RichiestaAvvioLocale'
+
+  interfacciaVista:
+    address: connectedgames/giochi/{gameId}/interfaccia/vista
+    title: Vista dell'interfaccia locale
+    summary: Codice di sessione, postazioni, incontri selezionabili ed esito delle richieste (retained).
+    parameters:
+      gameId:
+        $ref: '#/components/parameters/gameId'
+    messages:
+      vistaInterfaccia:
+        $ref: '#/components/messages/VistaInterfaccia'
+
+  interfacciaStato:
+    address: connectedgames/giochi/{gameId}/interfaccia/stato
+    title: Stato dell'interfaccia locale
+    summary: Presenza dell'interfaccia del gioco (retained, LWT).
+    parameters:
+      gameId:
+        $ref: '#/components/parameters/gameId'
+    messages:
+      statoDispositivo:
+        $ref: '#/components/messages/StatoDispositivo'
+
+operations:
+
+  riceviLetturaSensore:
+    action: receive
+    channel:
+      $ref: '#/channels/sensoreEventi'
+    title: Riceve una rilevazione del sensore
+    summary: Filtra, numera e interpreta l'evento secondo il regolamento della partita.
+    description: |
+      Duplicato o sotto la soglia di antirimbalzo: scartato. Fuori dalla finestra della partita
+      o durante una sospensione: registrato e non conteggiato. Condizione di fine soddisfatta:
+      la partita termina.
+
+      Casi d'uso: UC-20 RegistrazioneEventoGioco, UC-22 TerminePartita,
+      UC-25 SospensioneRipresaPartita, UC-38 PartitaOffline, UC-09 DefinizioneSensoriAttuatori
+      (sensori emulati).
+    tags:
+      - name: Sensori
+    bindings:
+      mqtt:
+        qos: 1
+        retain: false
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/sensoreEventi/messages/letturaSensore'
+
+  riceviStatoSensore:
+    action: receive
+    channel:
+      $ref: '#/channels/sensoreStato'
+    title: Riceve lo stato del sensore
+    summary: Rileva sensori guasti o non raggiungibili.
+    description: |
+      Casi d'uso: UC-11 InstallazioneGioco (verifica di connettività), UC-41 SegnalazioneGuasto,
+      UC-14 CambioStatoGioco (guasto di un sensore obbligatorio: passaggio automatico in
+      manutenzione).
+    tags:
+      - name: Sensori
+    bindings:
+      mqtt:
+        qos: 1
+        retain: true
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/sensoreStato/messages/statoDispositivo'
+
+  inviaComandoSensore:
+    action: send
+    channel:
+      $ref: '#/channels/sensoreComandi'
+    title: Verifica la connettività del sensore
+    summary: Il sensore risponde ripubblicando il proprio stato con lo stesso commandId.
+    description: |
+      Sensore che non risponde alla verifica: gioco in manutenzione.
+
+      Casi d'uso: UC-11 InstallazioneGioco, UC-41 SegnalazioneGuasto.
+    tags:
+      - name: Sensori
+    bindings:
+      mqtt:
+        qos: 1
+        retain: false
+        messageExpiryInterval: 30
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/sensoreComandi/messages/comandoVerifica'
+    reply:
+      channel:
+        $ref: '#/channels/sensoreStato'
+      messages:
+        - $ref: '#/channels/sensoreStato/messages/statoDispositivo'
+
+  inviaVistaDisplay:
+    action: send
+    channel:
+      $ref: '#/channels/attuatoreVista'
+    title: Aggiorna il display del gioco
+    description: |
+      | Vista | Quando | Casi d'uso |
+      |---|---|---|
+      | `TABELLONE` | Partita in corso o sospesa; azzerato all'avvio | UC-19, UC-21, UC-24, UC-25, UC-38 |
+      | `ESITO` | Partita terminata | UC-22 |
+      | `ATTESA` | Nessuna partita in corso | UC-15, UC-21, UC-42 |
+      | `AVVISO` | Gioco in manutenzione o fuori servizio, dispositivo guasto, coda locale piena | UC-14, UC-21, UC-38, UC-41 |
+    tags:
+      - name: Attuatori
+    bindings:
+      mqtt:
+        qos: 1
+        retain: true
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/attuatoreVista/messages/vistaTabellone'
+      - $ref: '#/channels/attuatoreVista/messages/vistaEsito'
+      - $ref: '#/channels/attuatoreVista/messages/vistaAttesa'
+      - $ref: '#/channels/attuatoreVista/messages/vistaAvviso'
+
+  inviaComandoAttuatore:
+    action: send
+    channel:
+      $ref: '#/channels/attuatoreComandi'
+    title: Invia un comando all'attuatore
+    description: |
+      Casi d'uso: UC-21 AggiornamentoInterfacciaLocale (effetti sonori o luminosi, comandi agli
+      attuatori), UC-11 InstallazioneGioco (verifica di connettività).
+    tags:
+      - name: Attuatori
+    bindings:
+      mqtt:
+        qos: 1
+        retain: false
+        messageExpiryInterval: 10
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/attuatoreComandi/messages/comandoEffetto'
+      - $ref: '#/channels/attuatoreComandi/messages/comandoAziona'
+      - $ref: '#/channels/attuatoreComandi/messages/comandoVerifica'
+    reply:
+      channel:
+        $ref: '#/channels/attuatoreStato'
+      messages:
+        - $ref: '#/channels/attuatoreStato/messages/statoDispositivo'
+
+  riceviStatoAttuatore:
+    action: receive
+    channel:
+      $ref: '#/channels/attuatoreStato'
+    title: Riceve lo stato dell'attuatore
+    description: |
+      Casi d'uso: UC-21 AggiornamentoInterfacciaLocale (display non raggiungibile o guasto),
+      UC-41 SegnalazioneGuasto, UC-11 InstallazioneGioco.
+    tags:
+      - name: Attuatori
+    bindings:
+      mqtt:
+        qos: 1
+        retain: true
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/attuatoreStato/messages/statoDispositivo'
+
+  riceviInputInterfaccia:
+    action: receive
+    channel:
+      $ref: '#/channels/interfacciaInput'
+    title: Riceve un'azione dall'interfaccia locale
+    summary: Gestisce identificazione, selezione dell'incontro e richiesta di avvio.
+    description: |
+      L'identificazione viene verificata presso il server o, se non raggiungibile, sulla
+      replica locale dei giocatori; un'identità non riconosciuta partecipa come ospite. La
+      richiesta di avvio viene inoltrata al server su `giochi/{gameId}/avvio`; senza risposta
+      entro il timeout, la partita parte in modalità autonoma.
+
+      Casi d'uso: UC-18 IdentificazionePressoGioco, UC-19 AvvioPartita, UC-29 PartitaDiTorneo,
+      UC-38 PartitaOffline, UC-42 PrenotazioneGioco.
+    tags:
+      - name: Interfaccia
+    bindings:
+      mqtt:
+        qos: 1
+        retain: false
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/interfacciaInput/messages/identificazioneLocale'
+      - $ref: '#/channels/interfacciaInput/messages/selezioneIncontro'
+      - $ref: '#/channels/interfacciaInput/messages/richiestaAvvioLocale'
+    reply:
+      channel:
+        $ref: '#/channels/interfacciaVista'
+      messages:
+        - $ref: '#/channels/interfacciaVista/messages/vistaInterfaccia'
+
+  inviaVistaInterfaccia:
+    action: send
+    channel:
+      $ref: '#/channels/interfacciaVista'
+    title: Aggiorna l'interfaccia locale
+    description: |
+      Casi d'uso: UC-18 IdentificazionePressoGioco (codice di sessione, postazioni),
+      UC-19 AvvioPartita (avvio respinto), UC-29 PartitaDiTorneo (incontri selezionabili),
+      UC-38 PartitaOffline (nessuna nuova partita a coda piena).
+    tags:
+      - name: Interfaccia
+    bindings:
+      mqtt:
+        qos: 1
+        retain: true
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/interfacciaVista/messages/vistaInterfaccia'
+
+  riceviStatoInterfaccia:
+    action: receive
+    channel:
+      $ref: '#/channels/interfacciaStato'
+    title: Riceve lo stato dell'interfaccia locale
+    description: |
+      Casi d'uso: UC-41 SegnalazioneGuasto.
+    tags:
+      - name: Interfaccia
+    bindings:
+      mqtt:
+        qos: 1
+        retain: true
+        bindingVersion: 0.2.0
+    messages:
+      - $ref: '#/channels/interfacciaStato/messages/statoDispositivo'
+
+components:
+
+  securitySchemes:
+    credenzialiDispositivo:
+      type: userPassword
+      description: |
+        Credenziali del dispositivo di campo impostate in fase di installazione (UC-11):
+        username uguale all'identificativo del dispositivo (es. `gioco-101-sensore-1`).
+    credenzialiEdge:
+      type: userPassword
+      description: Account locale dell'applicazione edge, con accesso a `connectedgames/giochi/#`.
+
+  parameters:
+    gameId:
+      description: Identificativo del gioco installato (`GiocoInstallato.idGioco`).
+      examples:
+        - '101'
+    sensorId:
+      description: Identificativo del sensore installato (`Sensore.idSensore`).
+      examples:
+        - '1'
+    actuatorId:
+      description: Identificativo dell'attuatore o display installato (`Attuatore.idAttuatore`).
+      examples:
+        - '1'
+
+  messages:
+
+    LetturaSensore:
+      name: LetturaSensore
+      title: Rilevazione del sensore
+      payload:
+        $ref: '#/components/schemas/LetturaSensore'
+      examples:
+        - name: goal
+          payload:
+            sensorId: 1
+            gameId: 101
+            tipo: GOAL
+            valore: PORTA_A
+            rilevatoIl: '2026-10-09T18:32:15.120Z'
+            contatore: 3418
+            emulato: false
+
+    StatoDispositivo:
+      name: StatoDispositivo
+      title: Stato del dispositivo di campo
+      payload:
+        $ref: '#/components/schemas/StatoDispositivo'
+      correlationId:
+        $ref: '#/components/correlationIds/commandId'
+      examples:
+        - name: online
+          payload:
+            dispositivoId: 1
+            tipoDispositivo: SENSORE
+            gameId: 101
+            stato: ONLINE
+            emulato: false
+            diagnostica:
+              firmware: 1.4.2
+              rssi: -61
+            timestamp: '2026-10-09T18:00:00Z'
+        - name: rispostaVerifica
+          payload:
+            dispositivoId: 1
+            tipoDispositivo: ATTUATORE
+            gameId: 101
+            stato: ONLINE
+            commandId: 4d5e6f70-8192-4a3b-9c4d-5e6f708192a3
+            timestamp: '2026-10-09T10:05:00Z'
+        - name: lastWill
+          summary: Payload registrato come Last Will.
+          payload:
+            dispositivoId: 2
+            tipoDispositivo: SENSORE
+            gameId: 101
+            stato: OFFLINE
+
+    ComandoVerificaConnettivita:
+      name: ComandoVerificaConnettivita
+      title: Comando VERIFICA_CONNETTIVITA
+      payload:
+        $ref: '#/components/schemas/ComandoVerificaConnettivita'
+      correlationId:
+        $ref: '#/components/correlationIds/commandId'
+      examples:
+        - name: verifica
+          payload:
+            commandId: 4d5e6f70-8192-4a3b-9c4d-5e6f708192a3
+            tipo: VERIFICA_CONNETTIVITA
+            emessoIl: '2026-10-09T10:04:59Z'
+
+    VistaTabellone:
+      name: VistaTabellone
+      title: Vista TABELLONE
+      payload:
+        $ref: '#/components/schemas/VistaTabellone'
+      examples:
+        - name: inCorso
+          payload:
+            tipoVista: TABELLONE
+            gameId: 101
+            matchId: 9001
+            stato: IN_CORSO
+            punteggi:
+              - postazione: A
+                nome: mario88
+                punteggio: 6
+              - postazione: B
+                nome: Ospite
+                punteggio: 4
+            turno: A
+            cronometro:
+              inCorso: true
+              tempoTrascorsoSecondi: 312
+              tempoResiduoSecondi: 288
+              riferitoA: '2026-10-09T18:35:12Z'
+            modalitaAutonoma: false
+            aggiornatoIl: '2026-10-09T18:35:12Z'
+        - name: sospesa
+          payload:
+            tipoVista: TABELLONE
+            gameId: 101
+            matchId: 9001
+            stato: SOSPESA
+            punteggi:
+              - postazione: A
+                nome: mario88
+                punteggio: 6
+              - postazione: B
+                nome: Ospite
+                punteggio: 4
+            cronometro:
+              inCorso: false
+              tempoTrascorsoSecondi: 330
+              tempoResiduoSecondi: 270
+              riferitoA: '2026-10-09T18:35:30Z'
+            modalitaAutonoma: false
+            aggiornatoIl: '2026-10-09T18:35:30Z'
+
+    VistaEsito:
+      name: VistaEsito
+      title: Vista ESITO
+      payload:
+        $ref: '#/components/schemas/VistaEsito'
+      examples:
+        - name: vittoria
+          payload:
+            tipoVista: ESITO
+            gameId: 101
+            matchId: 9001
+            risultato: '10-7'
+            esiti:
+              - postazione: A
+                nome: mario88
+                punteggio: 10
+                esito: VITTORIA
+              - postazione: B
+                nome: Ospite
+                punteggio: 7
+                esito: SCONFITTA
+            spareggioApplicato: false
+            aggiornatoIl: '2026-10-09T18:40:00Z'
+
+    VistaAttesa:
+      name: VistaAttesa
+      title: Vista ATTESA
+      payload:
+        $ref: '#/components/schemas/VistaAttesa'
+      examples:
+        - name: promo
+          payload:
+            tipoVista: ATTESA
+            gameId: 101
+            contenuti:
+              - contenutoId: 31
+                content: https://cdn.example.com/promo/happy-hour.png
+                formato: image/png
+                priorita: 10
+                validoDal: '2026-10-09T17:00:00Z'
+                validoAl: '2026-10-09T20:00:00Z'
+            contenutoPredefinito: https://cdn.example.com/promo/logo-locale.png
+            prossimaPrenotazione:
+              inizio: '2026-10-09T21:00:00Z'
+              fine: '2026-10-09T21:30:00Z'
+              username: mario88
+            modalitaAutonoma: false
+            aggiornatoIl: '2026-10-09T18:40:30Z'
+
+    VistaAvviso:
+      name: VistaAvviso
+      title: Vista AVVISO
+      payload:
+        $ref: '#/components/schemas/VistaAvviso'
+      examples:
+        - name: manutenzione
+          payload:
+            tipoVista: AVVISO
+            gameId: 101
+            motivo: GIOCO_IN_MANUTENZIONE
+            messaggio: Gioco in manutenzione.
+            aggiornatoIl: '2026-10-09T18:40:01Z'
+
+    ComandoEffetto:
+      name: ComandoEffetto
+      title: Comando EFFETTO
+      payload:
+        $ref: '#/components/schemas/ComandoEffetto'
+      examples:
+        - name: suonoGoal
+          payload:
+            commandId: 5e6f7081-92a3-4b4c-8d5e-6f708192a3b4
+            tipo: EFFETTO
+            effetto: SONORO
+            nome: GOAL
+            durataMs: 1500
+            emessoIl: '2026-10-09T18:32:15.200Z'
+
+    ComandoAziona:
+      name: ComandoAziona
+      title: Comando AZIONA
+      payload:
+        $ref: '#/components/schemas/ComandoAziona'
+      examples:
+        - name: azionamento
+          payload:
+            commandId: 6f708192-a3b4-4c5d-9e6f-708192a3b4c5
+            tipo: AZIONA
+            azione: SBLOCCA_PALLINE
+            emessoIl: '2026-10-09T18:30:00Z'
+
+    IdentificazioneLocale:
+      name: IdentificazioneLocale
+      title: Identificazione presso il gioco
+      payload:
+        $ref: '#/components/schemas/IdentificazioneLocale'
+      examples:
+        - name: pin
+          payload:
+            inputId: 70819283-a4b5-4c6d-8e7f-8192a3b4c5d6
+            tipo: IDENTIFICAZIONE
+            gameId: 101
+            postazione: A
+            metodo: PIN
+            credenziale: '4821'
+            timestamp: '2026-10-09T18:28:00Z'
+        - name: ospite
+          payload:
+            inputId: 8192a3b4-c5d6-4e7f-9081-92a3b4c5d6e7
+            tipo: IDENTIFICAZIONE
+            gameId: 101
+            postazione: B
+            metodo: OSPITE
+            timestamp: '2026-10-09T18:28:30Z'
+
+    SelezioneIncontro:
+      name: SelezioneIncontro
+      title: Selezione dell'incontro di torneo
+      payload:
+        $ref: '#/components/schemas/SelezioneIncontro'
+      examples:
+        - name: incontro
+          payload:
+            inputId: 92a3b4c5-d6e7-4f80-8192-a3b4c5d6e7f8
+            tipo: SELEZIONE_INCONTRO
+            gameId: 101
+            incontroId: 7001
+            timestamp: '2026-11-05T18:55:00Z'
+
+    RichiestaAvvioLocale:
+      name: RichiestaAvvioLocale
+      title: Richiesta di avvio dal gioco
+      payload:
+        $ref: '#/components/schemas/RichiestaAvvioLocale'
+      examples:
+        - name: avvio
+          payload:
+            inputId: a3b4c5d6-e7f8-4091-92a3-b4c5d6e7f809
+            tipo: RICHIESTA_AVVIO
+            gameId: 101
+            modalita: INDIVIDUALE
+            timestamp: '2026-10-09T18:29:30Z'
+
+    VistaInterfaccia:
+      name: VistaInterfaccia
+      title: Vista dell'interfaccia locale
+      payload:
+        $ref: '#/components/schemas/VistaInterfaccia'
+      examples:
+        - name: identificazione
+          payload:
+            gameId: 101
+            fase: IDENTIFICAZIONE
+            codiceSessione: K7Q2
+            scadenzaCodice: '2026-10-09T18:33:00Z'
+            modalitaIdentificazione: [APP, PIN, PROSSIMITA]
+            modalitaDisponibili: [INDIVIDUALE]
+            numeroContendenti: 2
+            postazioni:
+              - postazione: A
+                stato: IDENTIFICATO
+                username: mario88
+              - postazione: B
+                stato: LIBERA
+            modalitaAutonoma: false
+            aggiornatoIl: '2026-10-09T18:28:01Z'
+        - name: avvioRespinto
+          payload:
+            gameId: 101
+            fase: IDENTIFICAZIONE
+            codiceSessione: K7Q2
+            postazioni:
+              - postazione: A
+                stato: IDENTIFICATO
+                username: mario88
+              - postazione: B
+                stato: LIBERA
+            esitoUltimaRichiesta:
+              inputId: a3b4c5d6-e7f8-4091-92a3-b4c5d6e7f809
+              esito: RIFIUTATA
+              messaggio: Numero di contendenti non valido.
+            modalitaAutonoma: false
+            aggiornatoIl: '2026-10-09T18:29:31Z'
+
+  correlationIds:
+    commandId:
+      description: Identificativo del comando dell'edge, riportato nello stato del dispositivo.
+      location: $message.payload#/commandId
+
+  schemas:
+
+    Id:
+      type: integer
+      format: int64
+      minimum: 1
+    Istante:
+      type: string
+      format: date-time
+    Uuid:
+      type: string
+      format: uuid
+    MatchState:
+      type: string
+      description: Stati della partita (`MatchState` del diagramma delle classi).
+      enum: [CREATA, IN_CORSO, SOSPESA, TERMINATA, ANNULLATA]
+    MatchMode:
+      type: string
+      description: Modalità della partita (`MatchMode` del diagramma delle classi).
+      enum: [INDIVIDUALE, SQUADRE]
+    Postazione:
+      type: string
+      description: Postazione del gioco (es. lato A o B del biliardino).
+      examples: [A]
+
+    LetturaSensore:
+      type: object
+      required: [sensorId, gameId, tipo, rilevatoIl, contatore]
+      properties:
+        sensorId:
+          $ref: '#/components/schemas/Id'
+        gameId:
+          $ref: '#/components/schemas/Id'
+        tipo:
+          type: string
+          description: Tipo di evento dichiarato per il sensore dalla tipologia di gioco.
+        valore:
+          type: string
+          description: Valore rilevato, eventualmente nell'unità prevista dalla specifica.
+        unita:
+          type: string
+        rilevatoIl:
+          description: Istante secondo l'orologio del sensore; l'edge assegna l'istante ufficiale.
+          allOf:
+            - $ref: '#/components/schemas/Istante'
+        contatore:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Contatore monotono del sensore, usato dall'edge per scartare i duplicati.
+        emulato:
+          type: boolean
+          description: Vero se la rilevazione proviene da un emulatore.
+
+    StatoDispositivo:
+      type: object
+      required: [dispositivoId, tipoDispositivo, gameId, stato]
+      properties:
+        dispositivoId:
+          description: '`idSensore` o `idAttuatore`; per l''interfaccia locale, identificativo del dispositivo.'
+          allOf:
+            - $ref: '#/components/schemas/Id'
+        tipoDispositivo:
+          type: string
+          enum: [SENSORE, ATTUATORE, INTERFACCIA]
+        gameId:
+          $ref: '#/components/schemas/Id'
+        stato:
+          type: string
+          enum: [ONLINE, OFFLINE, DEGRADATO, GUASTO]
+        emulato:
+          type: boolean
+        commandId:
+          description: Comando di verifica a cui il messaggio risponde.
+          allOf:
+            - $ref: '#/components/schemas/Uuid'
+        diagnostica:
+          type: object
+          properties:
+            firmware:
+              type: string
+            rssi:
+              type: integer
+              format: int32
+              description: Potenza del segnale radio in dBm.
+            batteriaPercentuale:
+              type: integer
+              format: int32
+              minimum: 0
+              maximum: 100
+            codiceErrore:
+              type: string
+        timestamp:
+          description: Assente nel Last Will.
+          allOf:
+            - $ref: '#/components/schemas/Istante'
+
+    ComandoVerificaConnettivita:
+      type: object
+      required: [commandId, tipo, emessoIl]
+      properties:
+        commandId:
+          $ref: '#/components/schemas/Uuid'
+        tipo:
+          type: string
+          const: VERIFICA_CONNETTIVITA
+        emessoIl:
+          $ref: '#/components/schemas/Istante'
+
+    PunteggioPostazione:
+      type: object
+      required: [postazione, punteggio]
+      properties:
+        postazione:
+          $ref: '#/components/schemas/Postazione'
+        nome:
+          type: string
+          description: Nickname del giocatore, nome della squadra o "Ospite".
+        punteggio:
+          type: integer
+          format: int32
+
+    VistaTabellone:
+      type: object
+      required: [tipoVista, gameId, matchId, stato, punteggi, cronometro, aggiornatoIl]
+      properties:
+        tipoVista:
+          type: string
+          const: TABELLONE
+        gameId:
+          $ref: '#/components/schemas/Id'
+        matchId:
+          $ref: '#/components/schemas/Id'
+        stato:
+          description: '`SOSPESA` mostra lo stato di sospensione con il cronometro fermo.'
+          allOf:
+            - $ref: '#/components/schemas/MatchState'
+        punteggi:
+          type: array
+          items:
+            $ref: '#/components/schemas/PunteggioPostazione'
+        turno:
+          $ref: '#/components/schemas/Postazione'
+        cronometro:
+          type: object
+          required: [inCorso, tempoTrascorsoSecondi, riferitoA]
+          properties:
+            inCorso:
+              type: boolean
+            tempoTrascorsoSecondi:
+              type: integer
+              format: int32
+              minimum: 0
+              description: Tempo trascorso all'istante `riferitoA`.
+            tempoResiduoSecondi:
+              type: integer
+              format: int32
+              minimum: 0
+            riferitoA:
+              $ref: '#/components/schemas/Istante'
+        modalitaAutonoma:
+          type: boolean
+          description: Se vero il display segnala che l'edge è offline (UC-38).
+        aggiornatoIl:
+          $ref: '#/components/schemas/Istante'
+
+    VistaEsito:
+      type: object
+      required: [tipoVista, gameId, matchId, risultato, esiti, aggiornatoIl]
+      properties:
+        tipoVista:
+          type: string
+          const: ESITO
+        gameId:
+          $ref: '#/components/schemas/Id'
+        matchId:
+          $ref: '#/components/schemas/Id'
+        risultato:
+          type: string
+        esiti:
+          type: array
+          items:
+            allOf:
+              - $ref: '#/components/schemas/PunteggioPostazione'
+              - type: object
+                required: [esito]
+                properties:
+                  esito:
+                    type: string
+                    enum: [VITTORIA, SCONFITTA, PAREGGIO]
+        spareggioApplicato:
+          type: boolean
+        aggiornatoIl:
+          $ref: '#/components/schemas/Istante'
+
+    VistaAttesa:
+      type: object
+      required: [tipoVista, gameId, contenuti, aggiornatoIl]
+      properties:
+        tipoVista:
+          type: string
+          const: ATTESA
+        gameId:
+          $ref: '#/components/schemas/Id'
+        contenuti:
+          type: array
+          description: Contenuti validi in ordine di priorità; vuoto se nessun contenuto è valido.
+          items:
+            type: object
+            required: [contenutoId, content, formato, priorita]
+            properties:
+              contenutoId:
+                $ref: '#/components/schemas/Id'
+              content:
+                type: string
+              formato:
+                type: string
+              priorita:
+                type: integer
+                format: int32
+              validoDal:
+                $ref: '#/components/schemas/Istante'
+              validoAl:
+                $ref: '#/components/schemas/Istante'
+        contenutoPredefinito:
+          type: string
+          description: Mostrato quando nessun contenuto è valido.
+        prossimaPrenotazione:
+          type: object
+          description: Fascia prenotata imminente o in corso (UC-42).
+          required: [inizio, fine]
+          properties:
+            inizio:
+              $ref: '#/components/schemas/Istante'
+            fine:
+              $ref: '#/components/schemas/Istante'
+            username:
+              type: string
+        modalitaAutonoma:
+          type: boolean
+        aggiornatoIl:
+          $ref: '#/components/schemas/Istante'
+
+    VistaAvviso:
+      type: object
+      required: [tipoVista, gameId, motivo, aggiornatoIl]
+      properties:
+        tipoVista:
+          type: string
+          const: AVVISO
+        gameId:
+          $ref: '#/components/schemas/Id'
+        motivo:
+          type: string
+          enum: [GIOCO_IN_MANUTENZIONE, GIOCO_FUORI_SERVIZIO, DISPOSITIVO_GUASTO, CODA_LOCALE_PIENA]
+        messaggio:
+          type: string
+        aggiornatoIl:
+          $ref: '#/components/schemas/Istante'
+
+    ComandoEffetto:
+      type: object
+      required: [commandId, tipo, effetto, nome, emessoIl]
+      properties:
+        commandId:
+          $ref: '#/components/schemas/Uuid'
+        tipo:
+          type: string
+          const: EFFETTO
+        effetto:
+          type: string
+          enum: [SONORO, LUMINOSO]
+        nome:
+          type: string
+          description: Effetto previsto dal regolamento o dalla tipologia (es. GOAL, FINE_PARTITA).
+        durataMs:
+          type: integer
+          format: int32
+          minimum: 0
+        emessoIl:
+          $ref: '#/components/schemas/Istante'
+
+    ComandoAziona:
+      type: object
+      required: [commandId, tipo, azione, emessoIl]
+      properties:
+        commandId:
+          $ref: '#/components/schemas/Uuid'
+        tipo:
+          type: string
+          const: AZIONA
+        azione:
+          type: string
+          description: Azione prevista per l'attuatore dalla tipologia di gioco.
+        parametri:
+          type: object
+          additionalProperties: true
+        emessoIl:
+          $ref: '#/components/schemas/Istante'
+
+    IdentificazioneLocale:
+      type: object
+      required: [inputId, tipo, gameId, postazione, metodo, timestamp]
+      properties:
+        inputId:
+          $ref: '#/components/schemas/Uuid'
+        tipo:
+          type: string
+          const: IDENTIFICAZIONE
+        gameId:
+          $ref: '#/components/schemas/Id'
+        postazione:
+          $ref: '#/components/schemas/Postazione'
+        metodo:
+          type: string
+          description: '`OSPITE`: il contendente partecipa senza identificarsi e senza statistiche personali.'
+          enum: [PIN, PROSSIMITA, OSPITE]
+        credenziale:
+          type: string
+          description: PIN inserito o identificativo letto dal supporto (assente per `OSPITE`).
+        timestamp:
+          $ref: '#/components/schemas/Istante'
+
+    SelezioneIncontro:
+      type: object
+      required: [inputId, tipo, gameId, incontroId, timestamp]
+      properties:
+        inputId:
+          $ref: '#/components/schemas/Uuid'
+        tipo:
+          type: string
+          const: SELEZIONE_INCONTRO
+        gameId:
+          $ref: '#/components/schemas/Id'
+        incontroId:
+          description: Incontro programmato (`IncontroProgrammato.idIncontro`).
+          allOf:
+            - $ref: '#/components/schemas/Id'
+        timestamp:
+          $ref: '#/components/schemas/Istante'
+
+    RichiestaAvvioLocale:
+      type: object
+      description: |
+        Richiesta di avvio con i contendenti già associati alle postazioni. Se è stato
+        selezionato un incontro di torneo, modalità e contendenti sono quelli imposti dal torneo.
+      required: [inputId, tipo, gameId, modalita, timestamp]
+      properties:
+        inputId:
+          $ref: '#/components/schemas/Uuid'
+        tipo:
+          type: string
+          const: RICHIESTA_AVVIO
+        gameId:
+          $ref: '#/components/schemas/Id'
+        modalita:
+          $ref: '#/components/schemas/MatchMode'
+        timestamp:
+          $ref: '#/components/schemas/Istante'
+
+    VistaInterfaccia:
+      type: object
+      required: [gameId, fase, aggiornatoIl]
+      properties:
+        gameId:
+          $ref: '#/components/schemas/Id'
+        fase:
+          type: string
+          enum: [ATTESA, IDENTIFICAZIONE, PARTITA_IN_CORSO, NON_DISPONIBILE]
+        codiceSessione:
+          type: string
+          description: Codice da inserire nell'app per identificarsi presso il gioco (UC-18).
+        scadenzaCodice:
+          $ref: '#/components/schemas/Istante'
+        modalitaIdentificazione:
+          type: array
+          items:
+            type: string
+            enum: [APP, PIN, PROSSIMITA]
+        modalitaDisponibili:
+          type: array
+          items:
+            $ref: '#/components/schemas/MatchMode'
+        numeroContendenti:
+          type: integer
+          format: int32
+          minimum: 1
+        postazioni:
+          type: array
+          items:
+            type: object
+            required: [postazione, stato]
+            properties:
+              postazione:
+                $ref: '#/components/schemas/Postazione'
+              stato:
+                type: string
+                enum: [LIBERA, IDENTIFICATO, OSPITE]
+              username:
+                type: string
+        incontriSelezionabili:
+          type: array
+          description: Incontri di torneo programmati ora nel locale (UC-29).
+          items:
+            type: object
+            required: [idIncontro, dataOra]
+            properties:
+              idIncontro:
+                $ref: '#/components/schemas/Id'
+              dataOra:
+                $ref: '#/components/schemas/Istante'
+              contendenti:
+                type: array
+                items:
+                  type: string
+        esitoUltimaRichiesta:
+          type: object
+          description: Esito dell'ultima azione inviata su `interfaccia/input`.
+          required: [inputId, esito]
+          properties:
+            inputId:
+              $ref: '#/components/schemas/Uuid'
+            esito:
+              type: string
+              enum: [ACCETTATA, RIFIUTATA]
+            messaggio:
+              type: string
+        modalitaAutonoma:
+          type: boolean
+          description: Vero se l'edge è offline; a coda piena non è possibile avviare nuove partite.
+        aggiornatoIl:
+          $ref: '#/components/schemas/Istante'

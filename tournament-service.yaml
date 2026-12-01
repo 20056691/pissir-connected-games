@@ -1,0 +1,750 @@
+openapi: 3.0.3
+info:
+  title: PISSIR - Tournament Service API
+  version: 1.0.0
+  description: |
+    API REST del microservizio **Tournament Service**: creazione dei tornei, iscrizioni,
+    generazione del calendario degli incontri, classifiche e chiusura.
+
+    Gli endpoint corrispondono ai metodi del controller `TournamentController`
+    del diagramma delle classi di implementazione.
+
+    ## Allineamento con l'implementazione
+    - Formato supportato: solo girone all'italiana (`ROUND_ROBIN`), su tipologie a 2 contendenti.
+    - Aggiunti rispetto al diagramma: stato `ANNULLATO` del torneo; `maxPartecipanti` e
+      `regolamentoVersione` del torneo; `tournamentId` dell'incontro programmato; l'endpoint
+      `GET /scheduled-matches/{id}`, usato dal Match Service per le partite di torneo.
+    - Alla chiusura i contendenti ancora in parità dopo tutti i criteri restano a pari merito
+      (stessa `position`), invece di bloccare la chiusura con un `409`.
+    - Lo stato degli incontri si ricava dalle partite del Match Service a ogni aggiornamento
+      della classifica, che il Match Service richiede da solo a ogni partita di torneo
+      terminata, corretta o annullata.
+    - Non ancora implementati: avvisi agli iscritti (UC-43) e una lettura del calendario dopo
+      la generazione.
+servers:
+  - url: http://localhost:8084/api
+    description: Ambiente locale di sviluppo
+tags:
+  - name: TournamentController
+    description: Tornei, iscrizioni, calendario e classifiche.
+security:
+  - bearerAuth: []
+
+paths:
+  /tournaments:
+    post:
+      tags: [TournamentController]
+      operationId: createTournament
+      summary: Crea un torneo
+      description: |
+        Crea un torneo su una tipologia di gioco pubblicata, con formato, modalità, locali
+        partecipanti, finestre di iscrizione e di svolgimento, criteri di punteggio e di spareggio.
+        Ogni locale deve essere attivo e avere almeno un gioco della tipologia. La versione del
+        regolamento viene congelata (quella indicata, oppure la corrente). Il torneo nasce
+        `CREATO` e passa ad `APERTO` da solo all'inizio della finestra di iscrizione.
+
+        Ruolo richiesto: amministratore di piattaforma (`PIATTAFORMA`).
+
+        Casi d'uso: UC-26 CreazioneTorneo.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTournamentRequest'
+      responses:
+        '201':
+          description: Torneo creato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TournamentResponse'
+        '400':
+          description: |
+            Dati non validi, formato diverso da `ROUND_ROBIN`, finestre temporali incoerenti,
+            criteri non validi o versione del regolamento inesistente.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Tipologia di gioco o locale inesistente.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: |
+            Tipologia di gioco non pubblicata o non a 2 contendenti, locale non attivo, oppure
+            locale senza giochi idonei.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    get:
+      tags: [TournamentController]
+      operationId: getTournaments
+      summary: Elenca i tornei
+      description: |
+        Restituisce l'elenco dei tornei, eventualmente filtrato per stato
+        (ad esempio `APERTO` per i tornei con iscrizioni aperte).
+
+        Casi d'uso: UC-27 IscrizioneTorneo, UC-45 SuggerimentiTornei.
+      parameters:
+        - name: stato
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/TournamentState'
+      responses:
+        '200':
+          description: Elenco dei tornei.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/TournamentResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /tournaments/{id}:
+    parameters:
+      - $ref: '#/components/parameters/TournamentId'
+    get:
+      tags: [TournamentController]
+      operationId: getTournament
+      summary: Restituisce un torneo
+      description: |
+        Restituisce i dati di un torneo.
+
+        Casi d'uso: UC-26 CreazioneTorneo, UC-27 IscrizioneTorneo.
+      responses:
+        '200':
+          description: Dati del torneo.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TournamentResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /tournaments/{tournamentId}/registrations:
+    parameters:
+      - $ref: '#/components/parameters/TournamentIdForRegistrations'
+    post:
+      tags: [TournamentController]
+      operationId: registerParticipant
+      summary: Iscrive un contendente al torneo
+      description: |
+        Iscrive al torneo un giocatore singolo o una squadra, dopo aver verificato i requisiti
+        di ammissione e i posti disponibili (`maxPartecipanti`). Lo stato dell'iscrizione
+        restituita è:
+        - `ATTIVA` se l'iscrizione è confermata;
+        - `LISTA_ATTESA` se i posti sono esauriti;
+        - `IN_ATTESA_COMPLETAMENTO` se la squadra ha meno di due membri: quando è completa, il
+          capitano ripete l'iscrizione e questa viene confermata.
+
+        Ruolo richiesto: giocatore autenticato. Un giocatore iscrive solo sé stesso; una
+        squadra la iscrive solo il suo capitano.
+
+        Casi d'uso: UC-27 IscrizioneTorneo.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateRegistrationRequest'
+      responses:
+        '201':
+          description: Iscrizione registrata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegistrationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Requisiti di ammissione non soddisfatti.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Iscrizione già presente, oppure iscrizioni non aperte.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /tournaments/{tournamentId}/registrations/{registrationId}:
+    parameters:
+      - $ref: '#/components/parameters/TournamentIdForRegistrations'
+      - $ref: '#/components/parameters/RegistrationId'
+    delete:
+      tags: [TournamentController]
+      operationId: withdrawRegistration
+      summary: Ritira un'iscrizione
+      description: |
+        Ritira l'iscrizione, che passa nello stato `RITIRATA` (non viene cancellata).
+        Se il ritiro avviene prima della generazione del calendario il posto passa al primo in
+        lista d'attesa; se avviene dopo, gli incontri ancora da giocare vengono assegnati a
+        tavolino all'avversario.
+
+        Consentito al titolare dell'iscrizione.
+
+        Casi d'uso: UC-27 IscrizioneTorneo, UC-28 GenerazioneCalendarioTorneo.
+      responses:
+        '200':
+          description: Iscrizione ritirata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegistrationResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Iscrizione già ritirata, oppure torneo concluso.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /tournaments/{id}/schedule:
+    parameters:
+      - $ref: '#/components/parameters/TournamentId'
+    post:
+      tags: [TournamentController]
+      operationId: generateSchedule
+      summary: Genera il calendario del torneo
+      description: |
+        Genera gli incontri del girone all'italiana, distribuisce le giornate uniformemente nella
+        finestra di svolgimento e gli incontri a rotazione fra i locali, e porta il torneo nello
+        stato `IN_CORSO`. Con un numero dispari di iscritti viene introdotto un turno di riposo.
+        Con meno di 2 iscritti il torneo passa ad `ANNULLATO`. L'avviso agli iscritti non è
+        ancora implementato.
+
+        Il calendario può essere rigenerato solo prima che sia disputato il primo incontro.
+
+        Ruolo richiesto: amministratore di piattaforma (`PIATTAFORMA`).
+
+        Casi d'uso: UC-28 GenerazioneCalendarioTorneo.
+      responses:
+        '201':
+          description: Calendario generato; restituisce gli incontri programmati.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/IncontroProgrammato'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: |
+            Torneo concluso o annullato, iscrizioni non ancora chiuse, iscritti sotto il minimo
+            del formato (il torneo viene annullato) oppure rigenerazione dopo il primo incontro
+            disputato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /tournaments/{id}/ranking:
+    parameters:
+      - $ref: '#/components/parameters/TournamentId'
+    get:
+      tags: [TournamentController]
+      operationId: getRanking
+      summary: Restituisce la classifica del torneo
+      description: |
+        Restituisce la classifica corrente del torneo (oppure quella finale, se il torneo è concluso).
+
+        Casi d'uso: UC-30 AggiornamentoClassificaTorneo, UC-31 ChiusuraTorneo.
+      responses:
+        '200':
+          description: Classifica del torneo.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RankingResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [TournamentController]
+      operationId: updateRanking
+      summary: Aggiorna la classifica del torneo
+      description: |
+        Ricalcola la classifica dai risultati validi del torneo (letti dal Match Service),
+        attribuendo i punti secondo i criteri del torneo e ordinando con i criteri di spareggio.
+        Gli incontri non disputati per il ritiro di un contendente sono conteggiati con il
+        risultato a tavolino; le partite annullate sono escluse. L'avviso agli iscritti non è
+        ancora implementato.
+
+        Invocato dal Match Service (token di servizio) al termine, alla correzione o
+        all'annullamento di ogni partita di torneo, anche importata dopo una sincronizzazione
+        offline; ammesso anche all'amministratore di piattaforma e all'edge di un gioco di un
+        locale del torneo.
+
+        Casi d'uso: UC-30 AggiornamentoClassificaTorneo, UC-39 SincronizzazioneDatiOffline.
+      security:
+        - bearerAuth: []
+        - edgeAuth: []
+      responses:
+        '200':
+          description: Classifica aggiornata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RankingResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Torneo già chiuso (la classifica non viene modificata) oppure non ancora in corso o annullato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /tournaments/{id}/close:
+    parameters:
+      - $ref: '#/components/parameters/TournamentId'
+    post:
+      tags: [TournamentController]
+      operationId: closeTournament
+      summary: Chiude il torneo
+      description: |
+        Ricalcola completamente la classifica, applica i criteri di spareggio, congela la
+        classifica finale e porta il torneo nello stato `CONCLUSO`. Prima della fine della
+        finestra di svolgimento il torneo si chiude solo se tutti gli incontri sono stati
+        giocati; dopo, gli incontri non ancora giocati vengono esclusi (stato `ANNULLATO`). I
+        contendenti ancora in parità dopo tutti i criteri restano a pari merito. Dopo la chiusura
+        il Match Service rifiuta correzioni e annullamenti delle partite del torneo.
+
+        Ruolo richiesto: amministratore di piattaforma (`PIATTAFORMA`).
+
+        Casi d'uso: UC-31 ChiusuraTorneo.
+      responses:
+        '200':
+          description: Torneo chiuso con classifica finale congelata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TournamentResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: |
+            Torneo non in corso, oppure incontri ancora da giocare prima della scadenza della
+            finestra di svolgimento.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /scheduled-matches/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Identificativo dell'incontro programmato.
+        schema:
+          type: integer
+          format: int64
+    get:
+      tags: [TournamentController]
+      operationId: getScheduledMatch
+      summary: Restituisce un incontro programmato
+      description: |
+        Endpoint aggiunto rispetto al diagramma. Restituisce un incontro del calendario: il
+        Match Service lo legge quando una partita indica `incontroId`, per applicare le regole
+        del torneo (contendenti, locale, finestra di svolgimento).
+
+        Casi d'uso: UC-29 PartitaDiTorneo.
+      responses:
+        '200':
+          description: Incontro programmato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IncontroProgrammato'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Token JWT della piattaforma rilasciato dallo User Service, con login locale o federato
+        (OpenID Connect), oppure token di servizio di un altro microservizio (issuer
+        `connectedgames-service`, ruolo `SERVIZIO`).
+    edgeAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Credenziale del dispositivo edge rilasciata dall'Edge Service in fase di provisioning
+        (UC-07): JWT con issuer `connectedgames-edge-service` e claim `edgeId`.
+
+  parameters:
+    TournamentId:
+      name: id
+      in: path
+      required: true
+      description: Identificativo del torneo.
+      schema:
+        type: integer
+        format: int64
+    TournamentIdForRegistrations:
+      name: tournamentId
+      in: path
+      required: true
+      description: Identificativo del torneo.
+      schema:
+        type: integer
+        format: int64
+    RegistrationId:
+      name: registrationId
+      in: path
+      required: true
+      description: Identificativo dell'iscrizione.
+      schema:
+        type: integer
+        format: int64
+
+  responses:
+    BadRequest:
+      description: Richiesta non valida (dati mancanti o non conformi).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: Token assente, non valido o scaduto.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: L'utente autenticato non ha i permessi necessari.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Risorsa non trovata.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    CreateTournamentRequest:
+      type: object
+      required:
+        - nome
+        - gameTypeId
+        - format
+        - mode
+        - localeIds
+        - registrationStart
+        - registrationEnd
+        - startDate
+        - endDate
+        - scoringCriteria
+      properties:
+        nome:
+          type: string
+          example: Coppa d'Autunno
+        gameTypeId:
+          type: integer
+          format: int64
+          example: 3
+        format:
+          type: string
+          description: Formato del torneo; è supportato solo `ROUND_ROBIN` (girone all'italiana).
+          example: ROUND_ROBIN
+        mode:
+          $ref: '#/components/schemas/TournamentMode'
+        localeIds:
+          type: array
+          description: Locali partecipanti, ciascuno con almeno un gioco idoneo.
+          minItems: 1
+          items:
+            type: integer
+            format: int64
+          example: [12, 15]
+        registrationStart:
+          type: string
+          format: date-time
+          example: '2026-10-15T00:00:00Z'
+        registrationEnd:
+          type: string
+          format: date-time
+          example: '2026-10-31T23:59:59Z'
+        startDate:
+          type: string
+          format: date-time
+          example: '2026-11-03T18:00:00Z'
+        endDate:
+          type: string
+          format: date-time
+          example: '2026-11-30T23:00:00Z'
+        scoringCriteria:
+          type: string
+          description: Criteri di attribuzione dei punti in classifica.
+          example: VITTORIA=3;PAREGGIO=1;SCONFITTA=0
+        tiebreakCriteria:
+          type: string
+          description: |
+            Criteri di spareggio in caso di parità di punti, nell'ordine di applicazione:
+            `SCONTRO_DIRETTO`, `DIFFERENZA_RETI`, `PUNTI_FATTI`.
+          example: SCONTRO_DIRETTO;DIFFERENZA_RETI
+        maxPartecipanti:
+          type: integer
+          format: int32
+          minimum: 2
+          description: Aggiunto rispetto al diagramma. Posti disponibili; oltre si va in lista d'attesa. Se assente, nessun limite.
+          example: 8
+        regolamentoVersione:
+          type: integer
+          format: int32
+          description: Aggiunto rispetto al diagramma. Versione del regolamento congelata per il torneo; se assente, la corrente.
+          example: 2
+
+    TournamentResponse:
+      type: object
+      properties:
+        tournamentId:
+          type: integer
+          format: int64
+          example: 21
+        name:
+          type: string
+          example: Coppa d'Autunno
+        gameTypeId:
+          type: integer
+          format: int64
+          example: 3
+        format:
+          type: string
+          example: ROUND_ROBIN
+        mode:
+          $ref: '#/components/schemas/TournamentMode'
+        localeIds:
+          type: array
+          items:
+            type: integer
+            format: int64
+          example: [12, 15]
+        registrationStart:
+          type: string
+          format: date-time
+          example: '2026-10-15T00:00:00Z'
+        registrationEnd:
+          type: string
+          format: date-time
+          example: '2026-10-31T23:59:59Z'
+        startDate:
+          type: string
+          format: date-time
+          example: '2026-11-03T18:00:00Z'
+        endDate:
+          type: string
+          format: date-time
+          example: '2026-11-30T23:00:00Z'
+        scoringCriteria:
+          type: string
+          example: VITTORIA=3;PAREGGIO=1;SCONFITTA=0
+        tiebreakCriteria:
+          type: string
+          example: SCONTRO_DIRETTO;DIFFERENZA_RETI
+        state:
+          $ref: '#/components/schemas/TournamentState'
+        maxPartecipanti:
+          type: integer
+          format: int32
+          description: Aggiunto rispetto al diagramma.
+          example: 8
+        regolamentoVersione:
+          type: integer
+          format: int32
+          description: Aggiunto rispetto al diagramma.
+          example: 2
+
+    CreateRegistrationRequest:
+      type: object
+      required: [participantId, tipo]
+      properties:
+        participantId:
+          type: integer
+          format: int64
+          description: Identificativo del giocatore o della squadra, secondo il tipo di iscrizione.
+          example: 42
+        tipo:
+          $ref: '#/components/schemas/RegistrationType'
+
+    RegistrationResponse:
+      type: object
+      properties:
+        registrationId:
+          type: integer
+          format: int64
+          example: 310
+        tournamentId:
+          type: integer
+          format: int64
+          example: 21
+        participantId:
+          type: integer
+          format: int64
+          example: 42
+        tipo:
+          $ref: '#/components/schemas/RegistrationType'
+        stato:
+          $ref: '#/components/schemas/RegistrationState'
+        dataIscrizione:
+          type: string
+          format: date-time
+          example: '2026-10-16T10:12:00Z'
+
+    RankingResponse:
+      type: object
+      properties:
+        tournamentId:
+          type: integer
+          format: int64
+          example: 21
+        lastUpdatedAt:
+          type: string
+          format: date-time
+          example: '2026-11-10T21:45:00Z'
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/RankingEntry'
+
+    RankingEntry:
+      type: object
+      properties:
+        position:
+          type: integer
+          format: int32
+          description: Contendenti a pari merito hanno la stessa posizione.
+          example: 1
+        participantId:
+          type: integer
+          format: int64
+          example: 42
+        participantName:
+          type: string
+          example: mario88
+        points:
+          type: number
+          format: double
+          example: 9
+
+    IncontroProgrammato:
+      type: object
+      description: Incontro del calendario del torneo (classe di model del diagramma).
+      properties:
+        idIncontro:
+          type: integer
+          format: int64
+          example: 7001
+        tournamentId:
+          type: integer
+          format: int64
+          description: Aggiunto rispetto al diagramma.
+          example: 21
+        contenderIds:
+          type: array
+          items:
+            type: integer
+            format: int64
+          example: [42, 57]
+        localeId:
+          type: integer
+          format: int64
+          example: 12
+        dataOra:
+          type: string
+          format: date-time
+          example: '2026-11-05T19:00:00Z'
+        stato:
+          $ref: '#/components/schemas/MatchScheduleState'
+
+    TournamentMode:
+      type: string
+      enum: [INDIVIDUALE, SQUADRE]
+
+    TournamentState:
+      type: string
+      description: '`ANNULLATO` è aggiunto rispetto al diagramma (iscritti insufficienti alla generazione del calendario).'
+      enum: [CREATO, APERTO, IN_CORSO, CONCLUSO, ANNULLATO]
+
+    MatchScheduleState:
+      type: string
+      enum: [PROGRAMMATO, IN_CORSO, DISPUTATO, FORFAIT, ANNULLATO]
+
+    RegistrationType:
+      type: string
+      enum: [INDIVIDUALE, SQUADRA]
+
+    RegistrationState:
+      type: string
+      enum: [ATTIVA, LISTA_ATTESA, IN_ATTESA_COMPLETAMENTO, RITIRATA]
+
+    ErrorResponse:
+      type: object
+      description: Formato comune delle risposte di errore (non presente nel diagramma delle classi).
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        status:
+          type: integer
+          format: int32
+          example: 404
+        error:
+          type: string
+          example: Not Found
+        message:
+          type: string
+          example: Risorsa non trovata.
+        path:
+          type: string
+          example: /api/tournaments/21

@@ -1,0 +1,39 @@
+# Servizi di supporto per lo sviluppo locale.
+# Gli script in ./db vengono eseguiti solo alla prima creazione del volume
+# (per ricrearlo: docker compose down -v).
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: pissir
+      POSTGRES_PASSWORD: pissir
+      POSTGRES_DB: user_service
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db:/docker-entrypoint-initdb.d:ro
+
+  # Broker MQTT centrale (dispositivi edge ed Edge Service).
+  mosquitto:
+    image: eclipse-mosquitto:2
+    ports:
+      - "1883:1883"
+      - "9001:9001"
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mqttdata:/mosquitto/data
+
+  # Broker MQTT locale dell'edge (edge-device e dispositivi di campo, anche emulati).
+  mosquitto-edge:
+    image: eclipse-mosquitto:2
+    ports:
+      - "1884:1883"
+    volumes:
+      - ./mosquitto/mosquitto-edge.conf:/mosquitto/config/mosquitto.conf:ro
+      - mqttedgedata:/mosquitto/data
+
+volumes:
+  pgdata:
+  mqttdata:
+  mqttedgedata:

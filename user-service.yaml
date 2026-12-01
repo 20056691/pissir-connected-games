@@ -1,0 +1,1058 @@
+openapi: 3.0.3
+info:
+  title: PISSIR - User Service API
+  version: 1.0.0
+  description: |
+    API REST del microservizio **User Service**: registrazione e gestione degli utenti,
+    autenticazione e gestione delle squadre.
+
+    Gli endpoint corrispondono ai metodi dei controller `UserController`,
+    `AuthenticationController` e `TeamController` del diagramma delle classi di implementazione.
+
+    ## Autenticazione
+    Sono previste due modalità di accesso, che producono lo stesso JWT della piattaforma:
+    - **locale**, con e-mail e password (`POST /auth/login`);
+    - **federata**, tramite un provider di identità esterno con OpenID Connect
+      (flusso Authorization Code con PKCE, endpoint `/auth/oauth2/...`).
+
+    Il provider esterno serve solo a verificare l'identità al momento dell'accesso: tutte le
+    chiamate successive, verso questo e verso gli altri microservizi, usano il JWT della
+    piattaforma (`bearerAuth`), indipendentemente dalla modalità di accesso.
+
+    ## Allineamento con l'implementazione
+    - `statisticheVisibili` in `UpdateUserRequest` e `UserResponse`: aggiunto rispetto al
+      diagramma, è la preferenza di visibilità delle statistiche usata dallo Statistics Service
+      (UC-33, UC-36).
+    - Endpoint aggiunti per UC-05: `PUT /users/{id}/status` (stato dell'account) e
+      `PUT /users/{id}/role` (ruolo, tramite `manageRole` del diagramma); `UserResponse` riporta
+      anche `stato` e `role`.
+    - Endpoint aggiunto `POST /auth/refresh`: rinnova il JWT con i dati correnti dell'utente, così
+      un cambio di ruolo vale senza un nuovo accesso.
+    - `ExternalLoginPendingResponse` segue il diagramma: senza `suggestedUsername`.
+    - Squadre: i giocatori indicati entrano direttamente nella squadra, senza inviti; il primo
+      elemento di `playerIds` è il capitano.
+servers:
+  - url: http://localhost:8081/api
+    description: Ambiente locale di sviluppo
+tags:
+  - name: UserController
+    description: Registrazione, consultazione e aggiornamento degli utenti.
+  - name: AuthenticationController
+    description: Login locale e federato (OpenID Connect), logout e validazione dei token di sessione.
+  - name: TeamController
+    description: Creazione e gestione delle squadre.
+security:
+  - bearerAuth: []
+
+paths:
+  /users:
+    post:
+      tags: [UserController]
+      operationId: registerUser
+      summary: Registra un nuovo utente
+      description: |
+        Crea un account con ruolo giocatore. L'account viene creato nello stato `IN_ATTESA`
+        e passa ad `ATTIVO` dopo la conferma del recapito e-mail; se la verifica non viene
+        completata entro la scadenza l'account viene eliminato.
+
+        La registrazione tramite provider di identità esterno segue invece il flusso federato
+        (`POST /auth/oauth2/{provider}/callback` e `POST /auth/oauth2/register`).
+
+        Accesso pubblico (non richiede autenticazione).
+
+        Casi d'uso: UC-01 RegistrazioneGiocatore.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterUserRequest'
+      responses:
+        '201':
+          description: Utente registrato, in attesa della verifica del recapito.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: E-mail già associata a un account oppure username già in uso.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    get:
+      tags: [UserController]
+      operationId: getUsers
+      summary: Elenca gli utenti
+      description: |
+        Restituisce l'elenco degli utenti registrati sulla piattaforma.
+
+        Ruolo richiesto: amministratore di piattaforma (`PIATTAFORMA`).
+
+        Casi d'uso: UC-05 GestioneUtentiRuoli.
+      responses:
+        '200':
+          description: Elenco degli utenti.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/UserResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /users/{id}:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+    get:
+      tags: [UserController]
+      operationId: getUser
+      summary: Restituisce un utente
+      description: |
+        Restituisce i dati del profilo di un utente.
+
+        Casi d'uso: UC-04 GestioneProfilo, UC-05 GestioneUtentiRuoli.
+      responses:
+        '200':
+          description: Dati dell'utente.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [UserController]
+      operationId: updateUser
+      summary: Aggiorna il profilo di un utente
+      description: |
+        Aggiorna nome, biografia e foto profilo dell'utente e, se indicata, la visibilità delle
+        statistiche agli altri utenti (`statisticheVisibili`; se assente resta invariata).
+
+        Consentito all'utente titolare del profilo o all'amministratore di piattaforma.
+
+        Casi d'uso: UC-04 GestioneProfilo, UC-33 ConsultazioneStatistichePersonali.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateUserRequest'
+      responses:
+        '200':
+          description: Profilo aggiornato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /users/{id}/status:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+    put:
+      tags: [UserController]
+      operationId: changeStatus
+      summary: Cambia lo stato di un account
+      description: |
+        Endpoint aggiunto rispetto al diagramma. Attiva, sospende o disabilita l'account; solo un
+        account `ATTIVO` può accedere. In mancanza della verifica dell'e-mail è anche il modo di
+        attivare un nuovo giocatore.
+
+        Ruolo richiesto: amministratore di piattaforma (`PIATTAFORMA`), che non può cambiare lo
+        stato del proprio account.
+
+        Casi d'uso: UC-05 GestioneUtentiRuoli.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangeStatusRequest'
+      responses:
+        '200':
+          description: Stato aggiornato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Tentativo di cambiare il proprio account.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /users/{id}/role:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+    put:
+      tags: [UserController]
+      operationId: manageRole
+      summary: Assegna o revoca il ruolo di amministratore
+      description: |
+        Endpoint aggiunto rispetto al diagramma, che chiama `UserService.manageRole`. Con `role`
+        valorizzato l'utente diventa amministratore di quel tipo; con `role` assente o `null` torna
+        giocatore. Il ruolo è scritto nel JWT: l'interfaccia web dell'utente si accorge del cambio
+        con `GET /auth/validate` e ottiene un token aggiornato con `POST /auth/refresh`, senza un
+        nuovo accesso.
+
+        Ruolo richiesto: amministratore di piattaforma (`PIATTAFORMA`), che non può cambiare il
+        proprio ruolo.
+
+        Casi d'uso: UC-05 GestioneUtentiRuoli.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangeRoleRequest'
+      responses:
+        '200':
+          description: Ruolo aggiornato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Tentativo di cambiare il proprio account.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /auth/login:
+    post:
+      tags: [AuthenticationController]
+      operationId: login
+      summary: Autentica un utente
+      description: |
+        Verifica le credenziali locali e apre una sessione, restituendo un token JWT che
+        contiene i ruoli dell'utente e i relativi ambiti.
+
+        Resta disponibile anche quando un provider esterno non è raggiungibile. Gli account
+        creati tramite provider esterno non hanno password locale e non possono usare questo
+        endpoint: accedono con il flusso federato (`/auth/oauth2/...`).
+
+        Accesso pubblico (non richiede autenticazione).
+
+        Casi d'uso: UC-02 Autenticazione.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Autenticazione riuscita, sessione aperta.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JwtResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Credenziali errate.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Account sospeso, disabilitato o non ancora verificato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Account temporaneamente bloccato dopo ripetuti tentativi errati.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /auth/logout:
+    post:
+      tags: [AuthenticationController]
+      operationId: logout
+      summary: Chiude la sessione corrente
+      description: |
+        Invalida il token passato nell'header `Authorization` e chiude la sessione associata.
+        Per gli accessi federati viene chiusa solo la sessione della piattaforma, non quella
+        presso il provider esterno.
+
+        Casi d'uso: UC-02 Autenticazione, UC-03 AutenticazioneFederata.
+      responses:
+        '204':
+          description: Sessione chiusa.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /auth/validate:
+    get:
+      tags: [AuthenticationController]
+      operationId: validateToken
+      summary: Valida un token di sessione
+      description: |
+        Verifica che il token passato nell'header `Authorization` sia valido e non scaduto,
+        e restituisce l'utente a cui appartiene. Gli altri microservizi verificano invece il JWT
+        localmente, con la chiave condivisa, e leggono il ruolo dal claim `role`.
+
+        Casi d'uso: UC-02 Autenticazione.
+      responses:
+        '200':
+          description: Token valido; restituisce l'utente titolare della sessione.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /auth/refresh:
+    post:
+      tags: [AuthenticationController]
+      operationId: refresh
+      summary: Rinnova il token di sessione
+      description: |
+        Endpoint aggiunto rispetto al diagramma. Emette un nuovo JWT con i dati correnti
+        dell'utente (in particolare il ruolo, se l'amministratore di piattaforma lo ha cambiato)
+        e chiude la sessione del token passato nell'header `Authorization`, che da quel momento
+        lo User Service rifiuta. Gli altri microservizi verificano il JWT solo localmente: il
+        token precedente resta accettato da loro fino alla sua scadenza.
+
+        Casi d'uso: UC-05 GestioneUtentiRuoli, UC-02 Autenticazione.
+      responses:
+        '200':
+          description: Nuovo token, con la stessa durata di quello emesso all'accesso.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JwtResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /auth/providers:
+    get:
+      tags: [AuthenticationController]
+      operationId: getProviders
+      summary: Elenca i provider di identità esterni
+      description: |
+        Restituisce i provider di identità esterni configurati sulla piattaforma, che il
+        frontend mostra come alternative all'accesso con credenziali locali.
+
+        Accesso pubblico (non richiede autenticazione).
+
+        Casi d'uso: UC-03 AutenticazioneFederata (precondizione "provider configurato").
+      security: []
+      responses:
+        '200':
+          description: Elenco dei provider configurati (vuoto se l'autenticazione federata non è attiva).
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ProviderResponse'
+
+  /auth/oauth2/{provider}/authorize:
+    parameters:
+      - $ref: '#/components/parameters/ProviderId'
+    get:
+      tags: [AuthenticationController]
+      operationId: authorize
+      summary: Avvia l'accesso tramite un provider esterno
+      description: |
+        Reindirizza il browser alla pagina di autenticazione del provider scelto, secondo il
+        flusso OpenID Connect Authorization Code con PKCE. Il server genera e conserva `state`,
+        `nonce` e `code_verifier`, e inserisce `state`, `nonce` e `code_challenge` nell'URL di
+        reindirizzamento.
+
+        Va invocato con una navigazione del browser, non con una chiamata AJAX. Al termine il
+        provider reindirizza alla pagina di callback del frontend, che prosegue con
+        `POST /auth/oauth2/{provider}/callback`. Se l'utente nega il consenso, il provider
+        reindirizza con `error=access_denied` e il frontend annulla l'accesso senza ulteriori
+        chiamate al server.
+
+        Accesso pubblico (non richiede autenticazione).
+
+        Casi d'uso: UC-03 AutenticazioneFederata (passo 1).
+      security: []
+      responses:
+        '302':
+          description: Reindirizzamento alla pagina di autenticazione del provider.
+          headers:
+            Location:
+              description: URL di autorizzazione del provider, con `state`, `nonce` e `code_challenge`.
+              schema:
+                type: string
+                format: uri
+        '404':
+          description: Provider non configurato sulla piattaforma.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /auth/oauth2/{provider}/callback:
+    parameters:
+      - $ref: '#/components/parameters/ProviderId'
+    post:
+      tags: [AuthenticationController]
+      operationId: handleCallback
+      summary: Completa l'accesso tramite un provider esterno
+      description: |
+        Riceve dal frontend il `code` e lo `state` restituiti dal provider. Il server verifica
+        lo `state`, scambia il `code` con i token presso il provider (usando `code_verifier` e
+        client secret, che non lasciano mai il server) e verifica l'`id_token`: firma con le
+        chiavi pubbliche del provider, `iss`, `aud`, `exp` e `nonce`.
+
+        L'esito dipende dall'identità esterna verificata:
+        - **identità già collegata a un account**: viene aperta la sessione e restituito il JWT
+          della piattaforma (`200`);
+        - **e-mail già usata da un account locale**: serve la conferma del collegamento con
+          `POST /auth/oauth2/link` (`202` con `nextStep = COLLEGAMENTO_ACCOUNT`);
+        - **nessun account esistente**: serve la scelta del nickname con
+          `POST /auth/oauth2/register` (`202` con `nextStep = COMPLETAMENTO_REGISTRAZIONE`).
+
+        Il JWT restituito è identico a quello del login locale.
+
+        Accesso pubblico (non richiede autenticazione).
+
+        Casi d'uso: UC-03 AutenticazioneFederata (passi 2-5), UC-02 Autenticazione.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OAuth2CallbackRequest'
+      responses:
+        '200':
+          description: Identità esterna già collegata a un account; sessione aperta.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JwtResponse'
+        '202':
+          description: Identità verificata; serve un ulteriore passo per collegare o creare l'account.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExternalLoginPendingResponse'
+        '400':
+          description: |
+            `state` non valido o scaduto, `code` rifiutato dal provider, oppure `id_token`
+            non valido o privo di un'e-mail verificata dal provider.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Account collegato sospeso o disabilitato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Provider non configurato sulla piattaforma.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: |
+            Provider non raggiungibile; il frontend propone l'accesso con credenziali locali
+            (`POST /auth/login`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /auth/oauth2/link:
+    post:
+      tags: [AuthenticationController]
+      operationId: confirmLink
+      summary: Collega un'identità esterna a un account locale
+      description: |
+        Collega l'identità esterna verificata nella callback all'account locale con la stessa
+        e-mail, e apre la sessione. Il titolare deve confermare con la password locale:
+        altrimenti chiunque controlli un account esterno con quella e-mail potrebbe
+        impossessarsi dell'account.
+
+        Dopo il collegamento l'utente può accedere sia con le credenziali locali sia tramite
+        il provider.
+
+        Accesso pubblico: l'operazione è autorizzata dal `pendingToken` ricevuto dalla callback.
+
+        Casi d'uso: UC-03 AutenticazioneFederata (alternativa "recapito già usato da un account locale").
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LinkAccountRequest'
+      responses:
+        '200':
+          description: Identità esterna collegata all'account; sessione aperta.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JwtResponse'
+        '400':
+          description: '`pendingToken` non valido, scaduto o già usato.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Password dell'account locale errata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Account locale sospeso o disabilitato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Account temporaneamente bloccato dopo ripetuti tentativi errati.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /auth/oauth2/register:
+    post:
+      tags: [AuthenticationController]
+      operationId: completeRegistration
+      summary: Completa la registrazione tramite provider esterno
+      description: |
+        Crea un nuovo account con ruolo giocatore a partire dall'identità esterna verificata
+        nella callback, con il nickname scelto dall'utente, e apre la sessione. L'e-mail è già
+        verificata dal provider, quindi l'account è subito `ATTIVO` senza messaggio di verifica.
+        L'account non ha password locale e accede solo tramite il provider.
+
+        Accesso pubblico: l'operazione è autorizzata dal `pendingToken` ricevuto dalla callback.
+
+        Casi d'uso: UC-01 RegistrazioneGiocatore (alternativa "registrazione tramite provider di
+        identità esterno"), UC-03 AutenticazioneFederata (passo 4).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompleteRegistrationRequest'
+      responses:
+        '201':
+          description: Account creato e collegato all'identità esterna; sessione aperta.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JwtResponse'
+        '400':
+          description: '`pendingToken` non valido, scaduto o già usato, oppure nickname non valido.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Nickname già in uso.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /teams:
+    post:
+      tags: [TeamController]
+      operationId: createTeam
+      summary: Crea una squadra
+      description: |
+        Crea una squadra con nome univoco. Il giocatore che la crea ne diventa il capitano ed è
+        il primo elemento di `playerIds`; i giocatori indicati entrano direttamente nella
+        squadra, senza inviti. La squadra è utilizzabile in partite e tornei solo quando ha
+        almeno due membri.
+
+        Ruolo richiesto: giocatore autenticato.
+
+        Casi d'uso: UC-17 GestioneSquadra.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTeamRequest'
+      responses:
+        '201':
+          description: Squadra creata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TeamResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Chi fa la richiesta non è un giocatore (ad esempio è un amministratore).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Nome della squadra già in uso.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /teams/{id}:
+    parameters:
+      - $ref: '#/components/parameters/TeamId'
+    get:
+      tags: [TeamController]
+      operationId: getTeam
+      summary: Restituisce una squadra
+      description: |
+        Restituisce nome e composizione di una squadra.
+
+        Casi d'uso: UC-17 GestioneSquadra.
+      responses:
+        '200':
+          description: Dati della squadra.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TeamResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [TeamController]
+      operationId: updateTeam
+      summary: Aggiorna una squadra
+      description: |
+        Modifica nome e composizione della squadra; i campi assenti restano invariati e il
+        capitano resta il primo membro. Con meno di due membri la squadra non è utilizzabile in
+        nuove partite e tornei. Le partite già avviate conservano la composizione congelata al
+        momento dell'avvio.
+
+        Consentito al capitano della squadra.
+
+        Casi d'uso: UC-17 GestioneSquadra.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateTeamRequest'
+      responses:
+        '200':
+          description: Squadra aggiornata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TeamResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Nuovo nome della squadra già in uso.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      tags: [TeamController]
+      operationId: deleteTeam
+      summary: Elimina una squadra
+      description: |
+        Elimina la squadra. Lo storico delle partite già disputate resta consultabile.
+
+        Consentito al capitano della squadra.
+
+        Casi d'uso: UC-17 GestioneSquadra.
+      responses:
+        '204':
+          description: Squadra eliminata.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Token JWT della piattaforma, ottenuto con il login locale (`POST /auth/login`) oppure al
+        termine del flusso federato (`/auth/oauth2/...`).
+
+  parameters:
+    ProviderId:
+      name: provider
+      in: path
+      required: true
+      description: Identificativo del provider di identità esterno (vedi `GET /auth/providers`).
+      schema:
+        type: string
+        example: google
+    UserId:
+      name: id
+      in: path
+      required: true
+      description: Identificativo dell'utente.
+      schema:
+        type: integer
+        format: int64
+    TeamId:
+      name: id
+      in: path
+      required: true
+      description: Identificativo della squadra.
+      schema:
+        type: integer
+        format: int64
+
+  responses:
+    BadRequest:
+      description: Richiesta non valida (dati mancanti o non conformi).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: Token assente, non valido o scaduto.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: L'utente autenticato non ha i permessi necessari.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Risorsa non trovata.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    RegisterUserRequest:
+      type: object
+      required: [username, email, password]
+      properties:
+        username:
+          type: string
+          description: Nickname univoco del giocatore.
+          example: mario88
+        email:
+          type: string
+          format: email
+          example: mario.rossi@example.com
+        password:
+          type: string
+          format: password
+          minLength: 8
+          example: S3greta!
+        nome:
+          type: string
+          example: Mario Rossi
+
+    UpdateUserRequest:
+      type: object
+      properties:
+        nome:
+          type: string
+          example: Mario Rossi
+        bio:
+          type: string
+          example: Appassionato di calciobalilla.
+        fotoProfilo:
+          type: string
+          description: URL o riferimento all'immagine del profilo.
+          example: https://cdn.example.com/avatar/42.png
+        statisticheVisibili:
+          type: boolean
+          description: |
+            Aggiunto rispetto al diagramma. Se `false`, le statistiche del giocatore non sono
+            visibili agli altri utenti e in leaderboard compare in forma anonima. Se assente resta
+            invariato.
+          example: true
+
+    UserResponse:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 42
+        username:
+          type: string
+          example: mario88
+        email:
+          type: string
+          format: email
+          example: mario.rossi@example.com
+        nome:
+          type: string
+          example: Mario Rossi
+        bio:
+          type: string
+          example: Appassionato di calciobalilla.
+        fotoProfilo:
+          type: string
+          example: https://cdn.example.com/avatar/42.png
+        statisticheVisibili:
+          type: boolean
+          description: Aggiunto rispetto al diagramma; vale `true` se non è mai stato impostato.
+          example: true
+        stato:
+          $ref: '#/components/schemas/UserStatus'
+        role:
+          $ref: '#/components/schemas/Role'
+
+    UserStatus:
+      type: string
+      description: Stato dell'account; solo `ATTIVO` può accedere.
+      enum: [IN_ATTESA, ATTIVO, SOSPESO, DISABILITATO]
+
+    Role:
+      type: string
+      description: Ruolo di amministratore; assente per i giocatori.
+      enum: [LOCALE, GIOCO, PIATTAFORMA]
+
+    ChangeStatusRequest:
+      type: object
+      description: Aggiunto rispetto al diagramma.
+      required: [stato]
+      properties:
+        stato:
+          $ref: '#/components/schemas/UserStatus'
+
+    ChangeRoleRequest:
+      type: object
+      description: Aggiunto rispetto al diagramma. `role` assente o `null` riporta l'utente a giocatore.
+      properties:
+        role:
+          allOf:
+            - $ref: '#/components/schemas/Role'
+          nullable: true
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          example: mario.rossi@example.com
+        password:
+          type: string
+          format: password
+          example: S3greta!
+
+    JwtResponse:
+      type: object
+      properties:
+        token:
+          type: string
+          description: Token JWT da inviare nell'header `Authorization` come `Bearer <token>`.
+          example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+
+    ProviderResponse:
+      type: object
+      description: Nuovo DTO per l'autenticazione federata (da aggiungere al diagramma delle classi).
+      properties:
+        providerId:
+          type: string
+          description: Identificativo del provider, usato nei percorsi `/auth/oauth2/{provider}`.
+          example: google
+        nome:
+          type: string
+          description: Nome del provider da mostrare all'utente.
+          example: Google
+
+    OAuth2CallbackRequest:
+      type: object
+      description: Nuovo DTO per l'autenticazione federata (da aggiungere al diagramma delle classi).
+      required: [code, state]
+      properties:
+        code:
+          type: string
+          description: Codice di autorizzazione restituito dal provider.
+          example: 4/0AeaYSHB3xk9...
+        state:
+          type: string
+          description: Valore `state` restituito dal provider, generato dal server in `authorize`.
+          example: q8Zt2mVf0aLr
+
+    ExternalLoginPendingResponse:
+      type: object
+      description: Nuovo DTO per l'autenticazione federata (da aggiungere al diagramma delle classi).
+      properties:
+        nextStep:
+          $ref: '#/components/schemas/ExternalLoginStep'
+        pendingToken:
+          type: string
+          description: |
+            Token monouso e a breve scadenza, legato all'identità esterna verificata. Va inviato a
+            `POST /auth/oauth2/link` o a `POST /auth/oauth2/register`, secondo `nextStep`.
+          example: pnd_7c1e9a4b2f
+        email:
+          type: string
+          format: email
+          description: E-mail verificata dal provider.
+          example: mario.rossi@gmail.com
+
+    LinkAccountRequest:
+      type: object
+      description: Nuovo DTO per l'autenticazione federata (da aggiungere al diagramma delle classi).
+      required: [pendingToken, password]
+      properties:
+        pendingToken:
+          type: string
+          example: pnd_7c1e9a4b2f
+        password:
+          type: string
+          format: password
+          description: Password dell'account locale da collegare.
+          example: S3greta!
+
+    CompleteRegistrationRequest:
+      type: object
+      description: Nuovo DTO per l'autenticazione federata (da aggiungere al diagramma delle classi).
+      required: [pendingToken, username]
+      properties:
+        pendingToken:
+          type: string
+          example: pnd_7c1e9a4b2f
+        username:
+          type: string
+          description: Nickname univoco scelto dall'utente.
+          example: mario88
+
+    ExternalLoginStep:
+      type: string
+      description: Passo richiesto per completare l'accesso federato.
+      enum: [COLLEGAMENTO_ACCOUNT, COMPLETAMENTO_REGISTRAZIONE]
+
+    CreateTeamRequest:
+      type: object
+      required: [nome]
+      properties:
+        nome:
+          type: string
+          description: Nome univoco della squadra.
+          example: I Tiratori
+        playerIds:
+          type: array
+          description: |
+            Giocatori che entrano nella squadra; il capitano (chi la crea) è aggiunto in testa
+            anche se non indicato.
+          items:
+            type: integer
+            format: int64
+          example: [42, 57]
+
+    UpdateTeamRequest:
+      type: object
+      properties:
+        nome:
+          type: string
+          example: I Tiratori
+        playerIds:
+          type: array
+          items:
+            type: integer
+            format: int64
+          example: [42, 57, 63]
+
+    TeamResponse:
+      type: object
+      properties:
+        teamId:
+          type: integer
+          format: int64
+          example: 7
+        nome:
+          type: string
+          example: I Tiratori
+        playerIds:
+          type: array
+          description: Membri della squadra; il primo è il capitano.
+          items:
+            type: integer
+            format: int64
+          example: [42, 57]
+
+    ErrorResponse:
+      type: object
+      description: Formato comune delle risposte di errore (non presente nel diagramma delle classi).
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        status:
+          type: integer
+          format: int32
+          example: 404
+        error:
+          type: string
+          example: Not Found
+        message:
+          type: string
+          example: Risorsa non trovata.
+        path:
+          type: string
+          example: /api/users/42

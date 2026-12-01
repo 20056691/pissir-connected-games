@@ -1,0 +1,469 @@
+openapi: 3.0.3
+info:
+  title: PISSIR - Statistics Service API
+  version: 1.0.0
+  description: |
+    API REST del microservizio **Statistics Service**: statistiche personali dei giocatori,
+    statistiche di utilizzo dei locali, statistiche globali della piattaforma e leaderboard.
+
+    Gli endpoint corrispondono ai metodi del controller `StatisticsController`
+    del diagramma delle classi di implementazione. Tutti gli endpoint sono in sola lettura,
+    tranne il ricalcolo degli aggregati.
+
+    ## Calcolo degli aggregati
+    Le statistiche si leggono da aggregati mensili (`Statistica`, con `periodoRiferimento` nel
+    formato `AAAA-MM`) per giocatore, per squadra e per gioco del locale. Sono ricostruiti per
+    intero dalle partite `TERMINATA` del Match Service all'avvio del servizio, ogni 60 minuti
+    (configurabile) e su richiesta (`POST /statistics/recalculate`). Le partite annullate non
+    sono conteggiate; quelle giocate come ospite non contano per i giocatori.
+
+    ## Allineamento con l'implementazione
+    - Aggiunti rispetto al diagramma: `gameId` e `teamId` in `Statistica`; il parametro
+      `teamId` di `GET /statistics/players/{playerId}`; l'endpoint
+      `POST /statistics/recalculate`.
+    - La visibilità delle statistiche è il campo `statisticheVisibili` del profilo (User
+      Service); l'area è il campo `area` del locale (Game Service).
+    - L'indice della leaderboard è configurabile (`PERCENTUALE_VITTORIE` di default, oppure
+      `PUNTEGGIO_MEDIO` o `PARTITE_GIOCATE`), con almeno 5 partite e le prime 10 posizioni.
+servers:
+  - url: http://localhost:8085/api
+    description: Ambiente locale di sviluppo
+tags:
+  - name: StatisticsController
+    description: Consultazione di statistiche e leaderboard.
+security:
+  - bearerAuth: []
+
+paths:
+  /statistics/players/{playerId}:
+    parameters:
+      - name: playerId
+        in: path
+        required: true
+        description: Identificativo del giocatore.
+        schema:
+          type: integer
+          format: int64
+    get:
+      tags: [StatisticsController]
+      operationId: getPlayerStats
+      summary: Restituisce le statistiche di un giocatore
+      description: |
+        Restituisce gli indicatori di rendimento del giocatore (partite giocate, vittorie,
+        percentuale di vittorie, punteggio medio) per tipologia di gioco e periodo, calcolati
+        dai risultati delle partite valide. Le partite annullate e quelle giocate come ospite
+        non sono conteggiate.
+
+        Consentito al giocatore stesso; per gli altri utenti si applicano le preferenze di
+        visibilità impostate nel profilo (`statisticheVisibili`). Senza `period` considera tutto
+        lo storico; senza `gameTypeId` tutte le tipologie.
+
+        Con `teamId` restituisce le statistiche di una squadra di cui il giocatore è membro.
+
+        Casi d'uso: UC-33 ConsultazioneStatistichePersonali.
+      parameters:
+        - $ref: '#/components/parameters/GameTypeIdQuery'
+        - $ref: '#/components/parameters/PeriodQuery'
+        - name: teamId
+          in: query
+          required: false
+          description: |
+            Aggiunto rispetto al diagramma. Squadra di cui il giocatore è membro: restituisce le
+            statistiche della squadra invece di quelle personali.
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Statistiche del giocatore.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlayerStatsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Statistiche non visibili secondo le preferenze del giocatore.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '400':
+          description: Periodo o parametri non validi.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: |
+            Giocatore inesistente, squadra non trovata fra quelle del giocatore, oppure nessuna
+            partita valida nel periodo scelto.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /statistics/locales/{localeId}:
+    parameters:
+      - name: localeId
+        in: path
+        required: true
+        description: Identificativo del locale.
+        schema:
+          type: integer
+          format: int64
+    get:
+      tags: [StatisticsController]
+      operationId: getLocalStats
+      summary: Restituisce le statistiche di un locale
+      description: |
+        Restituisce gli indicatori di utilizzo dei giochi del locale nel periodo scelto (di
+        default il mese corrente), con il confronto sul periodo precedente:
+        - `PARTITE_GIOCATE`: partite terminate sui giochi scelti;
+        - `UTILIZZO_GIOCO`: frazione del periodo, fino all'ultimo calcolo, in cui i giochi
+          scelti erano occupati da una partita (media sui giochi).
+
+        I dati sono indicati come parziali (`dataStatus = PARZIALI`) se un edge dei giochi scelti
+        è offline e il periodo rientra nei giorni in cui l'edge conserva le partite non ancora
+        sincronizzate (30, configurabile), oppure se lo stato degli edge non è verificabile.
+        L'Edge Service conosce solo lo stato attuale dell'edge, non la storia delle disconnessioni.
+
+        Ruolo richiesto: amministratore di locale (`LOCALE`) sul locale indicato.
+
+        Casi d'uso: UC-34 StatisticheLocale.
+      parameters:
+        - $ref: '#/components/parameters/PeriodQuery'
+        - name: gameIds
+          in: query
+          required: false
+          description: Giochi del locale da includere (tutti, se omesso).
+          style: form
+          explode: false
+          schema:
+            type: array
+            items:
+              type: integer
+              format: int64
+      responses:
+        '200':
+          description: Statistiche del locale (indicatori vuoti se non ci sono dati nel periodo).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LocalStatsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Locale inesistente, oppure gioco indicato in `gameIds` non appartenente al locale.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /statistics/global:
+    get:
+      tags: [StatisticsController]
+      operationId: getGlobalStats
+      summary: Restituisce le statistiche globali
+      description: |
+        Restituisce gli indicatori aggregati dell'intera piattaforma (`PARTITE_GIOCATE`,
+        `PUNTEGGIO_MEDIO`), calcolati sui dati validati, per tipologia di gioco, area (campo
+        `area` del locale) o periodo, con l'istante dell'ultimo calcolo. I dati dei locali
+        privati sono inclusi solo in forma aggregata. Se gli aggregati non sono aggiornati se ne
+        può chiedere il ricalcolo con `POST /statistics/recalculate`.
+
+        Ruolo richiesto: amministratore di piattaforma (`PIATTAFORMA`).
+
+        Casi d'uso: UC-35 StatisticheGlobali.
+      parameters:
+        - $ref: '#/components/parameters/GameTypeIdQuery'
+        - $ref: '#/components/parameters/PeriodQuery'
+        - $ref: '#/components/parameters/AreaQuery'
+      responses:
+        '200':
+          description: Statistiche globali.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GlobalStatsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /statistics/recalculate:
+    post:
+      tags: [StatisticsController]
+      operationId: recalculate
+      summary: Ricalcola gli aggregati statistici
+      description: |
+        Endpoint aggiunto rispetto al diagramma. Ricostruisce subito tutti gli aggregati dalle
+        partite terminate del Match Service, senza attendere il ricalcolo periodico. Al termine
+        `GET /statistics/global` riporta il nuovo istante in `lastCalculatedAt`.
+
+        Ruolo richiesto: amministratore di piattaforma (`PIATTAFORMA`).
+
+        Casi d'uso: UC-35 StatisticheGlobali (alternativa "aggregati non aggiornati").
+      responses:
+        '204':
+          description: Aggregati ricalcolati.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '502':
+          description: Match Service o Game Service non raggiungibili; restano gli aggregati precedenti.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /statistics/leaderboard:
+    get:
+      tags: [StatisticsController]
+      operationId: getLeaderboard
+      summary: Restituisce la leaderboard globale
+      description: |
+        Restituisce la graduatoria dei migliori giocatori di una tipologia di gioco fra locali
+        diversi, ordinata secondo l'indice configurato; a parità di indice conta il numero di
+        partite, e chi è pari in entrambi condivide la posizione. Sono esclusi i giocatori sotto
+        il numero minimo di partite; i giocatori con visibilità delle statistiche disattivata
+        compaiono in forma anonima ("Giocatore anonimo", senza `playerId`). Se non ci sono dati
+        per l'ambito scelto la graduatoria è vuota.
+
+        Contiene le prime posizioni e, se è più in basso, la posizione dell'utente che la
+        consulta. Senza `gameTypeId` comprende tutte le tipologie.
+
+        Casi d'uso: UC-36 LeaderboardGlobale.
+      parameters:
+        - $ref: '#/components/parameters/GameTypeIdQuery'
+        - $ref: '#/components/parameters/PeriodQuery'
+        - $ref: '#/components/parameters/AreaQuery'
+      responses:
+        '200':
+          description: Leaderboard.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaderboardResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Token JWT della piattaforma rilasciato dallo User Service, con login locale o federato (OpenID Connect).
+
+  parameters:
+    GameTypeIdQuery:
+      name: gameTypeId
+      in: query
+      required: false
+      description: Filtra per tipologia di gioco.
+      schema:
+        type: integer
+        format: int64
+    PeriodQuery:
+      name: period
+      in: query
+      required: false
+      description: Periodo di riferimento, come mese `AAAA-MM` (es. `2026-09`) o anno `AAAA` (es. `2026`).
+      schema:
+        type: string
+        example: '2026-09'
+    AreaQuery:
+      name: area
+      in: query
+      required: false
+      description: Ambito geografico (es. città o regione), confrontato con il campo `area` dei locali senza distinguere maiuscole e minuscole.
+      schema:
+        type: string
+        example: Piemonte
+
+  responses:
+    BadRequest:
+      description: Richiesta non valida (es. periodo non nel formato `AAAA` o `AAAA-MM`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: Token assente, non valido o scaduto.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: L'utente autenticato non ha i permessi necessari.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Risorsa non trovata.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    PlayerStatsResponse:
+      type: object
+      properties:
+        playerId:
+          type: integer
+          format: int64
+          example: 42
+        gameTypeId:
+          type: integer
+          format: int64
+          example: 3
+        period:
+          type: string
+          example: '2026-09'
+        totalMatches:
+          type: integer
+          format: int32
+          example: 25
+        wins:
+          type: integer
+          format: int32
+          example: 16
+        winRate:
+          type: number
+          format: double
+          description: Percentuale di vittorie (0-100).
+          example: 64
+        averageScore:
+          type: number
+          format: double
+          example: 8.4
+
+    LocalStatsResponse:
+      type: object
+      properties:
+        localeId:
+          type: integer
+          format: int64
+          example: 12
+        period:
+          type: string
+          example: '2026-09'
+        gameIds:
+          type: array
+          items:
+            type: integer
+            format: int64
+          example: [101, 102]
+        metrics:
+          type: object
+          description: Indicatori di utilizzo, per nome dell'indicatore.
+          additionalProperties:
+            type: number
+            format: double
+          example:
+            PARTITE_GIOCATE: 312
+            UTILIZZO_GIOCO: 0.42
+        previousPeriodComparison:
+          type: object
+          description: Variazione di ciascun indicatore rispetto al periodo precedente.
+          additionalProperties:
+            type: number
+            format: double
+          example:
+            PARTITE_GIOCATE: 0.12
+            UTILIZZO_GIOCO: -0.03
+        dataStatus:
+          type: string
+          description: Completezza dei dati (`COMPLETI`, oppure `PARZIALI` se l'edge è stato offline nel periodo).
+          example: COMPLETI
+
+    GlobalStatsResponse:
+      type: object
+      properties:
+        gameTypeId:
+          type: integer
+          format: int64
+          example: 3
+        period:
+          type: string
+          example: '2026-09'
+        area:
+          type: string
+          example: Piemonte
+        metrics:
+          type: object
+          description: Indicatori aggregati, per nome dell'indicatore.
+          additionalProperties:
+            type: number
+            format: double
+          example:
+            PARTITE_GIOCATE: 15840
+            PUNTEGGIO_MEDIO: 7.9
+        lastCalculatedAt:
+          type: string
+          format: date-time
+          description: Istante dell'ultimo calcolo degli aggregati.
+          example: '2026-10-09T03:00:00Z'
+
+    LeaderboardResponse:
+      type: object
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/LeaderboardEntry'
+
+    LeaderboardEntry:
+      type: object
+      properties:
+        position:
+          type: integer
+          format: int32
+          example: 1
+        playerId:
+          type: integer
+          format: int64
+          nullable: true
+          description: Assente se il giocatore ha disattivato la visibilità delle statistiche.
+          example: 42
+        playerName:
+          type: string
+          description: Nickname del giocatore, oppure etichetta anonima.
+          example: mario88
+        score:
+          type: number
+          format: double
+          example: 1530.5
+
+    ErrorResponse:
+      type: object
+      description: Formato comune delle risposte di errore (non presente nel diagramma delle classi).
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        status:
+          type: integer
+          format: int32
+          example: 404
+        error:
+          type: string
+          example: Not Found
+        message:
+          type: string
+          example: Risorsa non trovata.
+        path:
+          type: string
+          example: /api/statistics/players/42
