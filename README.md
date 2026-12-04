@@ -2,7 +2,7 @@
 
 Piattaforma per la gestione di giochi connessi, partite, tornei e statistiche. Questo README è una guida operativa per scaricare il progetto, avviare l'ambiente locale e provare il flusso di gioco tramite Edge Device e FieldEmulator.
 
-Per requisiti, architettura, diagrammi e scelte progettuali consulta la [relazione tecnica](docs/relazione/RelazioneTecnica.pdf).
+Per requisiti, architettura, diagrammi e scelte progettuali consulta la [relazione tecnica](docs/relazione/PISSIR_Relazione.pdf).
 
 ## Autori
 
