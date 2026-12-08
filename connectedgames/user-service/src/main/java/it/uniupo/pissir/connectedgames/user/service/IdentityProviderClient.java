@@ -29,6 +29,7 @@ import com.auth0.jwt.JWT;
 import com.auth0.jwt.algorithms.Algorithm;
 import com.auth0.jwt.exceptions.JWTVerificationException;
 import com.auth0.jwt.interfaces.DecodedJWT;
+import com.auth0.jwt.interfaces.Verification;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -51,6 +52,11 @@ public class IdentityProviderClient {
 
     private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(10);
     private static final String SCOPE = "openid email profile";
+    /** Tolleranza temporale per piccoli disallineamenti degli orologi, in secondi. */
+    private static final long CLOCK_SKEW_LEEWAY_SECONDS = 10L;
+
+    private static final System.Logger LOG =
+            System.getLogger(IdentityProviderClient.class.getName());
 
     private final Map<String, ProviderConfig> configs;
     private final Map<String, Discovery> discoveries = new ConcurrentHashMap<>();
@@ -119,15 +125,26 @@ public class IdentityProviderClient {
             if (!(key instanceof RSAPublicKey rsaKey)) {
                 throw new BadRequestResponse("Algoritmo di firma dell'id_token non supportato.");
             }
-            jwt = JWT.require(Algorithm.RSA256(rsaKey, null))
-                    .withIssuer(discovery.issuer())
-                    .withAudience(config.clientId())
+
+            // Configura tutti i controlli prima di costruire ed eseguire il verificatore.
+            Verification verification = JWT.require(Algorithm.RSA256(rsaKey, null));
+            if ("google".equals(provider)) {
+                // Google documenta entrambe le forme del claim iss.
+                verification.withIssuer("https://accounts.google.com", "accounts.google.com");
+            } else {
+                verification.withIssuer(discovery.issuer());
+            }
+
+            verification.withAudience(config.clientId())
                     .withClaim("nonce", nonce)
-                    .build()
-                    .verify(idToken);
+                    .acceptNotBefore(CLOCK_SKEW_LEEWAY_SECONDS)
+                    .acceptIssuedAt(CLOCK_SKEW_LEEWAY_SECONDS);
+
+            jwt = verification.build().verify(idToken);
         } catch (NetworkException e) {
             throw new BadGatewayResponse("Chiavi pubbliche del provider " + provider + " non raggiungibili.");
         } catch (JwkException | JWTVerificationException e) {
+            LOG.log(System.Logger.Level.ERROR, "Validazione ID Token fallita", e);
             throw new BadRequestResponse("id_token non valido.");
         }
 
