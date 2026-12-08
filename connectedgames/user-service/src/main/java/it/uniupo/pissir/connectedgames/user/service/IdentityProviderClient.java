@@ -1,22 +1,5 @@
 package it.uniupo.pissir.connectedgames.user.service;
 
-import com.auth0.jwk.Jwk;
-import com.auth0.jwk.JwkException;
-import com.auth0.jwk.JwkProvider;
-import com.auth0.jwk.JwkProviderBuilder;
-import com.auth0.jwk.NetworkException;
-import com.auth0.jwt.JWT;
-import com.auth0.jwt.algorithms.Algorithm;
-import com.auth0.jwt.exceptions.JWTVerificationException;
-import com.auth0.jwt.interfaces.DecodedJWT;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import io.javalin.http.BadGatewayResponse;
-import io.javalin.http.BadRequestResponse;
-import io.javalin.http.NotFoundResponse;
-import it.uniupo.pissir.connectedgames.user.model.IdentitaEsterna;
-
 import java.io.IOException;
 import java.net.MalformedURLException;
 import java.net.URI;
@@ -36,6 +19,24 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+
+import com.auth0.jwk.Jwk;
+import com.auth0.jwk.JwkException;
+import com.auth0.jwk.JwkProvider;
+import com.auth0.jwk.JwkProviderBuilder;
+import com.auth0.jwk.NetworkException;
+import com.auth0.jwt.JWT;
+import com.auth0.jwt.algorithms.Algorithm;
+import com.auth0.jwt.exceptions.JWTVerificationException;
+import com.auth0.jwt.interfaces.DecodedJWT;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import io.javalin.http.BadGatewayResponse;
+import io.javalin.http.BadRequestResponse;
+import io.javalin.http.NotFoundResponse;
+import it.uniupo.pissir.connectedgames.user.model.IdentitaEsterna;
 
 /**
  * Client OpenID Connect verso i provider di identità esterni (UC-03): flusso Authorization Code

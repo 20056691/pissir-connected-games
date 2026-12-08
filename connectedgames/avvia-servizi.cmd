@@ -9,6 +9,9 @@ cd /d "%~dp0"
 rem Chiave condivisa per firmare e verificare i JWT: la stessa per tutti i servizi (almeno 32 caratteri).
 if "%JWT_SECRET%"=="" set "JWT_SECRET=connectedgames-chiave-di-sviluppo-lunga-almeno-32-caratteri"
 
+rem Accesso con Google
+if exist "%~dp0oidc-google.cmd" call "%~dp0oidc-google.cmd"
+
 for %%s in (user-service game-service match-service tournament-service edge-service statistics-service web-app) do (
     if not exist "%%s\target\%%s.jar" (
         echo Manca %%s\target\%%s.jar: esegui prima "mvn package" nella cartella connectedgames.
